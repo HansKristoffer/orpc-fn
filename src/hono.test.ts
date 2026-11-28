@@ -1,10 +1,10 @@
+import zlib from 'node:zlib'
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { ORPCError, os } from '@orpc/server'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { captureStreamingBatch } from '../tests/batch.js'
 import { createRouter, fn, quiet, user } from '../tests/fixture.js'
-import { createFn } from './index.js'
 import {
 	formatServerTiming,
 	markRequestArrival,
@@ -12,6 +12,13 @@ import {
 	normalizeExpoOrigin,
 	timed
 } from './hono.js'
+import {
+	compressBytes,
+	fitsUnderBytes,
+	negotiateEncoding
+} from './http/compression.js'
+import { pathnameOf } from './http/mount.js'
+import { createFn } from './index.js'
 import { hasTag } from './meta.js'
 
 describe('normalizeExpoOrigin (ported from orpc-context-headers.test.ts)', () => {
@@ -463,4 +470,55 @@ test('formatServerTiming', () => {
 	expect(
 		formatServerTiming(10, { queue_ms: 1, auth_ms: 2.5, handler_ms: undefined })
 	).toBe('total;dur=10.00, queue;dur=1.00, auth;dur=2.50')
+})
+
+test('pathnameOf matches URL pathname across relative, full and dot-segment URLs', () => {
+	const cases = [
+		'/',
+		'/rpc/order/get',
+		'/rpc/order/get?a=1#frag',
+		'http://localhost:3000/rpc/order/get?x=1',
+		'https://api.example.com',
+		'http://localhost/rpc/../api/items',
+		'/rpc/./items',
+		'//example.com/rpc/items'
+	]
+	for (const url of cases) {
+		expect(pathnameOf(url)).toBe(new URL(url, 'http://localhost').pathname)
+	}
+})
+
+test('compressBytes and negotiateEncoding handle both sync (<=16KB) and async (>16KB) bodies', async () => {
+	expect(negotiateEncoding('gzip;q=0.5, br;q=0.9')).toBe('br')
+	expect(negotiateEncoding('gzip;q=0.9, br;q=0.5')).toBe('gzip')
+	expect(negotiateEncoding('gzip;q=0.5, br;q=0.9')).toBe('br')
+
+	const small = new TextEncoder().encode('hello world '.repeat(200))
+	const large = new TextEncoder().encode('hello world '.repeat(2500))
+	expect(small.byteLength).toBeLessThan(16 * 1024)
+	expect(large.byteLength).toBeGreaterThan(16 * 1024)
+
+	for (const payload of [small, large]) {
+		const br = await compressBytes('br', payload)
+		expect(zlib.brotliDecompressSync(br)).toEqual(Buffer.from(payload))
+		const gz = await compressBytes('gzip', payload)
+		expect(zlib.gunzipSync(gz)).toEqual(Buffer.from(payload))
+	}
+})
+
+test('fitsUnderBytes conservatively bounds JSON byte length without false positives', () => {
+	expect(fitsUnderBytes({ json: { id: 'abc', ok: true } }, 511)).toBe(true)
+	// Matches oRPC's null-prototype serialized records (`Object.create(Object.create(null))`).
+	const orpcNullRecord = Object.assign(Object.create(Object.create(null)), {
+		id: 'abc',
+		ok: true
+	})
+	expect(fitsUnderBytes({ json: orpcNullRecord, meta: undefined }, 511)).toBe(
+		true
+	)
+	expect(fitsUnderBytes({ text: 'a'.repeat(100) }, 511)).toBe(false)
+	// Control characters expand up to 6 bytes (\u0000) in JSON; 90 * 6 = 540 > 511.
+	expect(fitsUnderBytes({ text: '\u0000'.repeat(90) }, 511)).toBe(false)
+	expect(fitsUnderBytes({ at: new Date(0) }, 511)).toBe(false)
+	expect(fitsUnderBytes({ toJSON: () => 'x'.repeat(1000) }, 511)).toBe(false)
 })

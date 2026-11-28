@@ -54,29 +54,38 @@ export const rpcJson = new RPCJsonSerializer({
 	}
 })
 
+export const EMPTY_META: readonly RPCJsonSerializationMeta[] = []
+
 /** The same meta in oRPC 1's numbers, or undefined when a type has none. */
 export function toLegacyMeta(
 	meta: readonly RPCJsonSerializationMeta[]
 ): LegacyMeta[] | undefined {
-	const legacy: LegacyMeta[] = []
-	for (const [type, ...path] of meta) {
-		const code = LEGACY_CODES[type]
+	if (meta.length === 0) return []
+	const legacy: LegacyMeta[] = new Array(meta.length)
+	for (let i = 0; i < meta.length; i++) {
+		const entry = meta[i]!
+		const code = LEGACY_CODES[entry[0]]
 		if (code === undefined) return undefined
-		legacy.push([code, ...(path as (string | number)[])])
+		const converted = entry.slice() as unknown as LegacyMeta
+		converted[0] = code
+		legacy[i] = converted
 	}
 	return legacy
 }
 
 /** Reads meta written by either oRPC version. */
 export function normalizeMeta(meta: unknown): RPCJsonSerializationMeta[] {
-	if (!Array.isArray(meta)) return []
-	return meta.map((entry: [unknown, ...(string | number)[]]) => {
-		const [type, ...path] = entry
-		return [
+	if (!Array.isArray(meta) || meta.length === 0) return []
+	const out: RPCJsonSerializationMeta[] = new Array(meta.length)
+	for (let i = 0; i < meta.length; i++) {
+		const entry = meta[i] as [unknown, ...(string | number)[]]
+		const type = entry[0]
+		const normalized = entry.slice() as unknown as RPCJsonSerializationMeta
+		normalized[0] =
 			typeof type === 'number'
 				? (LEGACY_TYPES[type] ?? String(type))
-				: String(type),
-			...path
-		]
-	})
+				: String(type)
+		out[i] = normalized
+	}
+	return out
 }

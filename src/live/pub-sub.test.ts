@@ -710,4 +710,24 @@ describe('createSubscriberDelivery', () => {
 		delivery.push(1)
 		expect((await pending).done).toBe(true)
 	})
+
+	test('delivers undefined payloads without prematurely closing', async () => {
+		const delivery = createSubscriberDelivery<undefined | number>({
+			maxSize: 4,
+			onFilterError: () => {},
+			onDrop: () => {}
+		})
+		const first = delivery.events.next()
+		delivery.push(undefined)
+		expect(await first).toEqual({ value: undefined, done: false })
+		delivery.push(undefined)
+		delivery.push(42)
+		expect(await delivery.events.next()).toEqual({
+			value: undefined,
+			done: false
+		})
+		expect(await delivery.events.next()).toEqual({ value: 42, done: false })
+		delivery.close()
+		expect((await delivery.events.next()).done).toBe(true)
+	})
 })

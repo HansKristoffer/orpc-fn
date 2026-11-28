@@ -740,3 +740,40 @@ describe('queryCacheSerializer', () => {
 		expect(restored.clientState.queries[0]?.state.data.at).toBeInstanceOf(Date)
 	})
 })
+
+test('streamPaths trie matches exact paths without excluding prefix siblings', async () => {
+	const trieClient: RouterClient<typeof router> = createORPCClient(
+		createRpcLink({
+			origin,
+			url,
+			fetch: serve,
+			streamPaths: [
+				['echo', 'live'],
+				['counter', 'get', 'stream']
+			]
+		})
+	)
+	hits.length = 0
+	const [a, b] = await Promise.all([
+		trieClient.echo({ text: 'a' }),
+		trieClient.echo({ text: 'b' })
+	])
+	expect([a.text, b.text]).toEqual(['a', 'b'])
+	// `['echo']` is a prefix of `['echo', 'live']` but not a leaf, so it still batches.
+	expect(hits).toEqual(['/rpc/echo/__batch__'])
+
+	const exactClient: RouterClient<typeof router> = createORPCClient(
+		createRpcLink({
+			origin,
+			url,
+			fetch: serve,
+			streamPaths: [['echo']]
+		})
+	)
+	hits.length = 0
+	await Promise.all([
+		exactClient.echo({ text: 'c' }),
+		exactClient.echo({ text: 'd' })
+	])
+	expect(hits).toEqual(['/rpc/echo', '/rpc/echo'])
+})

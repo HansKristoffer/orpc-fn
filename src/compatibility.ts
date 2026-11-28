@@ -90,15 +90,22 @@ export const [openapiMetaPlugin, readNativeOpenAPIMeta] = defineOrpcMeta(
 	}
 )
 
-export function openapiRoute(procedure: object): OpenAPIRoute {
-	const meta =
+function hasOrpcMeta(
+	procedure: object
+): procedure is { '~orpc': { meta: Meta } } {
+	return (
 		'~orpc' in procedure &&
 		typeof procedure['~orpc'] === 'object' &&
 		procedure['~orpc'] !== null &&
 		'meta' in procedure['~orpc']
-			? readNativeOpenAPIMeta(procedure as { '~orpc': { meta: Meta } })
-			: undefined
-	return meta ?? {}
+	)
+}
+
+export function openapiRoute(procedure: object): OpenAPIRoute {
+	return (
+		(hasOrpcMeta(procedure) ? readNativeOpenAPIMeta(procedure) : undefined) ??
+		{}
+	)
 }
 
 /**
@@ -115,12 +122,7 @@ export const [fnMetaPlugin, readNativeFnMeta] = defineOrpcMeta(
 )
 
 export function readStoredFnMeta(procedure: object): unknown {
-	return '~orpc' in procedure &&
-		typeof procedure['~orpc'] === 'object' &&
-		procedure['~orpc'] !== null &&
-		'meta' in procedure['~orpc']
-		? readNativeFnMeta(procedure as { '~orpc': { meta: Meta } })
-		: undefined
+	return hasOrpcMeta(procedure) ? readNativeFnMeta(procedure) : undefined
 }
 
 /**

@@ -135,6 +135,7 @@ export function createRedisTransport(driver: {
 } {
 	const publishScript = createLuaScript(driver.send, PUBLISH_LUA)
 	const channels = new Map<string, ChannelState>()
+	let totalListeners = 0
 	// An UNSUBSCRIBE still in flight would cancel a SUBSCRIBE sent after it.
 	const unsubscribing = new Map<string, Promise<unknown>>()
 	let current: {
@@ -159,6 +160,7 @@ export function createRedisTransport(driver: {
 			if (!error) return closing
 			const lost = [...channels.values()].flatMap((state) => [...state.entries])
 			channels.clear()
+			totalListeners = 0
 			for (const entry of lost) {
 				try {
 					entry.onLost?.(error)
@@ -184,9 +186,10 @@ export function createRedisTransport(driver: {
 			onReconnect() {
 				if (retired) return
 				// In-flight SUBSCRIBEs are excluded: they still land on their own.
-				const settled = [...channels]
-					.filter(([, state]) => state.settled)
-					.map(([channel]) => channel)
+				const settled: string[] = []
+				for (const [channel, state] of channels) {
+					if (state.settled) settled.push(channel)
+				}
 				void connection
 					.then((open) =>
 						Promise.all(
@@ -239,8 +242,15 @@ export function createRedisTransport(driver: {
 		async publish(messages, backlog) {
 			const [first] = messages
 			if (!first) return
-			if (!backlog && messages.length === 1) {
-				await driver.send('PUBLISH', [first.channel, first.payload])
+			if (messages.length === 1) {
+				if (!backlog) {
+					await driver.send('PUBLISH', [first.channel, first.payload])
+					return
+				}
+				await publishScript(
+					[first.channel, backlogKey(first.channel)],
+					[String(backlog.size), String(backlog.ttlSeconds), '1', first.payload]
+				)
 				return
 			}
 			const keys: string[] = []
@@ -249,7 +259,8 @@ export function createRedisTransport(driver: {
 				String(backlog?.size ?? 0),
 				String(backlog?.ttlSeconds ?? 0)
 			]
-			for (const { channel, payload } of messages) {
+			for (let i = 0; i < messages.length; i++) {
+				const { channel, payload } = messages[i]!
 				let slot = slots.get(channel)
 				if (slot === undefined) {
 					keys.push(channel, backlogKey(channel))
@@ -266,7 +277,11 @@ export function createRedisTransport(driver: {
 				'0',
 				'-1'
 			])
-			return Array.isArray(items) ? items.map(String) : []
+			if (!Array.isArray(items)) return []
+			for (let i = 0; i < items.length; i++) {
+				if (typeof items[i] !== 'string') return items.map(String)
+			}
+			return items as string[]
 		},
 		async subscribe(channel, listener, onLost, options) {
 			const entry: Entry = {
@@ -303,15 +318,17 @@ export function createRedisTransport(driver: {
 				state = created
 			}
 			state.entries.add(entry)
+			totalListeners++
 			try {
 				await state.ready
 			} catch (error) {
-				state.entries.delete(entry)
+				if (state.entries.delete(entry)) totalListeners--
 				throw error
 			}
 			const subscribed = state
 			return async () => {
 				if (!subscribed.entries.delete(entry)) return
+				totalListeners--
 				if (subscribed.entries.size > 0 || channels.get(channel) !== subscribed)
 					return
 				channels.delete(channel)
@@ -327,15 +344,13 @@ export function createRedisTransport(driver: {
 		},
 		stats: () => ({
 			channels: channels.size,
-			listeners: [...channels.values()].reduce(
-				(sum, state) => sum + state.entries.size,
-				0
-			),
+			listeners: totalListeners,
 			subscriberConnected: open ? (open.connected?.() ?? true) : false
 		}),
 		async close() {
 			const closing = current?.retire()
 			channels.clear()
+			totalListeners = 0
 			await closing
 			await Promise.allSettled([...unsubscribing.values()])
 		}

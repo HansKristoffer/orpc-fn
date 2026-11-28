@@ -12,7 +12,7 @@ const format = (scope: string, message: string, attributes?: LogAttributes) =>
 	`[${scope}] ${message}${attributes ? ` ${JSON.stringify(attributes)}` : ''}`
 
 const LOGGER_METHODS = new Set<PropertyKey>(['debug', 'info', 'warn', 'error'])
-const protectedLoggers = new WeakSet<object>()
+const protectedLoggers = new WeakMap<object, object>()
 
 /**
  * Default logger: silent for `debug`/`info`, console for `warn`/`error`, so a
@@ -38,33 +38,50 @@ export function createDefaultLogger(scope: string): FnLogger {
 			}
 		}
 	}
-	protectedLoggers.add(logger)
+	protectedLoggers.set(logger, logger)
 	return logger
 }
 
-/** Protect telemetry calls while preserving application logger extensions. */
-export function protectLogger<T extends FnLogger>(logger: T): T {
-	if (protectedLoggers.has(logger)) return logger
-	const cache = new Map<PropertyKey, unknown>()
-	const proxy = new Proxy(logger, {
-		get(target, key) {
-			const value = Reflect.get(target, key, target)
+/**
+ * Protect `methods` on `target` so throwing telemetry never replaces a call's
+ * outcome, while preserving extra properties/methods on `target`. Caches
+ * `original -> proxy` in `cache` so singleton loggers pay zero per-call cost.
+ */
+export function protectTelemetry<T extends object>(
+	target: T,
+	methods: ReadonlySet<PropertyKey>,
+	cache: WeakMap<object, object>
+): T {
+	const cached = cache.get(target)
+	if (cached) return cached as T
+
+	let bound: Map<PropertyKey, unknown> | undefined
+	const proxy = new Proxy(target, {
+		get(orig, key) {
+			const value = Reflect.get(orig, key, orig)
 			if (typeof value !== 'function') return value
-			const cached = cache.get(key)
-			if (cached !== undefined) return cached
-			const wrapped = LOGGER_METHODS.has(key)
+			const existing = bound?.get(key)
+			if (existing !== undefined) return existing
+			const wrapped = methods.has(key)
 				? (...args: unknown[]) => {
 						try {
-							return value.apply(target, args)
+							return value.apply(orig, args)
 						} catch {
 							/* Telemetry must not replace a procedure outcome. */
 						}
 					}
-				: value.bind(target)
-			cache.set(key, wrapped)
+				: value.bind(orig)
+			bound ??= new Map()
+			bound.set(key, wrapped)
 			return wrapped
 		}
 	})
-	protectedLoggers.add(proxy)
+	cache.set(target, proxy)
+	cache.set(proxy, proxy)
 	return proxy
+}
+
+/** Protect telemetry calls while preserving application logger extensions. */
+export function protectLogger<T extends FnLogger>(logger: T): T {
+	return protectTelemetry(logger, LOGGER_METHODS, protectedLoggers)
 }

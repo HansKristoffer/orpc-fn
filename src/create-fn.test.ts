@@ -382,6 +382,107 @@ describe('fn.completed', () => {
 			error_message: 'db down'
 		})
 	})
+
+	test('singleton class loggers keep their this binding and reuse one proxy wrapper', async () => {
+		class ClassLogger {
+			readonly entries: string[] = []
+			debug(msg: string) {
+				this.entries.push(`debug:${msg}`)
+			}
+			info(msg: string) {
+				this.entries.push(`info:${msg}`)
+			}
+			warn(msg: string) {
+				this.entries.push(`warn:${msg}`)
+			}
+			error(msg: string) {
+				this.entries.push(`error:${msg}`)
+			}
+		}
+		const singleton = new ClassLogger()
+		const seen: unknown[] = []
+		const { fn } = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger: () => singleton
+		})
+		const ping = fn({
+			name: 'ping',
+			handler: ({ logger }) => {
+				seen.push(logger)
+				logger.info('hi')
+				return 'ok'
+			}
+		})
+		await call(ping, undefined, { context: {} })
+		await call(ping, undefined, { context: {} })
+		expect(seen[0]).toBe(seen[1])
+		expect(singleton.entries).toEqual([
+			'info:hi',
+			'info:fn.completed',
+			'info:hi',
+			'info:fn.completed'
+		])
+	})
+
+	test('mixed sync and async guards, dynamic resolvers and extras run in order', async () => {
+		const order: string[] = []
+		const { fn } = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger: () => quiet,
+			guards: {
+				syncGuard: (v: string) => {
+					order.push(`sync:${v}`)
+					return true
+				},
+				asyncGuard: async (v: string) => {
+					await Promise.resolve()
+					order.push(`async:${v}`)
+					return v !== 'deny'
+				}
+			},
+			extras: async () => {
+				await Promise.resolve()
+				order.push('sharedExtra')
+				return { shared: 1 }
+			},
+			extrasByProcedure: {
+				public: () => {
+					order.push('scopedExtra')
+					return { scoped: 2 }
+				}
+			}
+		})
+		const route = fn({
+			name: 'mixed.pipeline',
+			syncGuard: 'a',
+			guardResolvers: {
+				asyncGuard: async ({ input }) => {
+					await Promise.resolve()
+					order.push('resolver')
+					return input.flag
+				}
+			},
+			input: z.object({ flag: z.string() }),
+			handler: ({ shared, scoped }) => {
+				order.push('handler')
+				return shared + scoped
+			}
+		})
+		await expect(call(route, { flag: 'ok' }, { context: {} })).resolves.toBe(3)
+		expect(order).toEqual([
+			'sync:a',
+			'resolver',
+			'async:ok',
+			'sharedExtra',
+			'scopedExtra',
+			'handler'
+		])
+		await expect(
+			call(route, { flag: 'deny' }, { context: {} })
+		).rejects.toThrow('Guard "asyncGuard" denied this call')
+	})
 })
 
 describe('OpenTelemetry', () => {

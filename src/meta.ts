@@ -104,28 +104,23 @@ export type FnBrand<TMeta extends object, TKey extends string> = {
 	readonly '~orpc-fn'?: { meta: TMeta; procedure: TKey }
 }
 
-type BrandOf<T> = T extends { readonly '~orpc-fn'?: infer TStored }
-	? Exclude<TStored, undefined>
-	: never
-
-type MetaFrom<T> = [BrandOf<T>] extends [never]
-	? Record<string, unknown>
-	: BrandOf<T> extends { meta: infer M extends object }
-		? M
-		: Record<string, unknown>
-
-type KeyFrom<T> = [BrandOf<T>] extends [never]
-	? string
-	: BrandOf<T> extends { procedure: infer K extends string }
-		? K
-		: string
+type UnwrapBrand<TStored> = [TStored] extends [never]
+	? FnMeta<Record<string, unknown>, string>
+	: TStored extends {
+				meta: infer M extends object
+				procedure: infer K extends string
+			}
+		? FnMeta<M, K>
+		: FnMeta<Record<string, unknown>, string>
 
 /**
  * What `readFnMeta` returns for `T`: the app's meta type and the procedure
  * key of a `fn()` route, `Record<string, unknown>` and `string` for any other
  * procedure.
  */
-export type FnMetaOf<T> = FnMeta<MetaFrom<T>, KeyFrom<T>>
+export type FnMetaOf<T> = T extends { readonly '~orpc-fn'?: infer TStored }
+	? UnwrapBrand<Exclude<TStored, undefined>>
+	: FnMeta<Record<string, unknown>, string>
 
 /** Declares the route metadata contract; it does not provide defaults. */
 export function defineMeta<T extends object>(): T {
@@ -139,10 +134,10 @@ export function readFnMeta<T extends AnyProcedure | AnyProcedureContract>(
 	const def = procedureDefinition(procedure)
 	const stored = readStoredFnMeta(procedure) as StoredFnMeta | undefined
 	const route = openapiRoute(procedure)
-	return {
+	const result: FnMeta = {
 		name: stored?.name,
-		procedure: stored?.procedure as KeyFrom<T> | undefined,
-		meta: (stored?.meta ?? {}) as Partial<MetaFrom<T>>,
+		procedure: stored?.procedure,
+		meta: stored?.meta ?? {},
 		description: route.description ?? route.summary ?? '',
 		summary: route.summary,
 		method: route.method,
@@ -156,6 +151,7 @@ export function readFnMeta<T extends AnyProcedure | AnyProcedureContract>(
 		guards: stored?.guards ?? {},
 		dynamicGuards: stored?.dynamicGuards ?? []
 	}
+	return result as unknown as FnMetaOf<T>
 }
 
 /**

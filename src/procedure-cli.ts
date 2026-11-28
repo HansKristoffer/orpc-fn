@@ -14,9 +14,8 @@ import {
 import { z } from 'zod/v4'
 import { procedureDefinition, soleSchema } from './compatibility.js'
 import { isExpectedClientError } from './expected-client-error.js'
-import { formatIssue, issuesOf } from './issues.js'
 import { type FnMeta, readFnMeta } from './meta.js'
-import { errorCodeOf, errorMessageOf } from './otel.js'
+import { formatExpectedError } from './tool-errors.js'
 import type { MaybePromise } from './types.js'
 
 export type ProcedureCommandsOptions<C, R extends AnyRouter = AnyRouter> = {
@@ -132,13 +131,7 @@ function toCommand<C, R extends AnyRouter>(
 				// A refusal the caller drives (auth, permission, not found, expected
 				// domain error) reads as a message, not a crash with a stack trace.
 				if (isExpectedClientError(error)) {
-					const code = errorCodeOf(error)
-					const message = errorMessageOf(error)
-					const lines = [
-						code ? `${code}: ${message}` : message,
-						...issuesOf(error).map(formatIssue)
-					]
-					throw new CliError(lines.join('\n'), { cause: error })
+					throw new CliError(formatExpectedError(error), { cause: error })
 				}
 				throw error
 			}

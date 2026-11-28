@@ -54,7 +54,7 @@ export function createStreamManifest(
 ): readonly (readonly string[])[] {
 	const paths: string[][] = []
 	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		if (readFnMeta(contract as AnyProcedure).stream) paths.push([...path])
+		if (readFnMeta(contract).stream) paths.push([...path])
 	})
 	if (unresolved.length)
 		throw new TypeError(
@@ -69,7 +69,7 @@ export async function createStreamManifestAsync(
 ): Promise<readonly (readonly string[])[]> {
 	const paths: string[][] = []
 	await walkProcedureContractsAsync(router, (contract, path) => {
-		if (readFnMeta(contract as AnyProcedure).stream) paths.push([...path])
+		if (readFnMeta(contract).stream) paths.push([...path])
 	})
 	return paths
 }

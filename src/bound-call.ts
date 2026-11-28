@@ -41,13 +41,22 @@ export function createBoundCall<TContext>(
 	signal?: AbortSignal,
 	tracing: Tracing = noTracing
 ): BoundCall<TContext> {
+	let options: { context: TContext; signal?: AbortSignal } | undefined
+	if (!tracing.enabled) {
+		return ((procedure: AnyProcedure, input: unknown) => {
+			if (signal?.aborted) return Promise.reject(signal.reason)
+			options ??= signal ? { context, signal } : { context }
+			return call(procedure, input, options)
+		}) as BoundCall<TContext>
+	}
 	return ((procedure: AnyProcedure, input: unknown) => {
 		const stored = readStoredFnMeta(procedure) as StoredFnMeta | undefined
 		const name = stored?.name ?? 'unknown_procedure'
 		return tracing.inSpan(`call: ${name}`, 'INTERNAL', async (span) => {
 			signal?.throwIfAborted()
 			span?.setAttribute('rpc.method', name)
-			return call(procedure, input, signal ? { context, signal } : { context })
+			options ??= signal ? { context, signal } : { context }
+			return call(procedure, input, options)
 		})
 	}) as BoundCall<TContext>
 }

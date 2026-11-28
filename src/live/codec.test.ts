@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { queryCacheSerializer } from '../client.js'
-import { decodeMessage, encodePayload } from './codec.js'
+import { decodeMessage, encodePayload, snapshotKey } from './codec.js'
 
 const value = {
 	at: new Date(0),
@@ -51,6 +51,34 @@ describe('pub/sub payloads across oRPC majors', () => {
 				})
 			)
 		).toThrow(TypeError)
+	})
+
+	test('plain JSON fast path preserves edge cases and produces unique message ids', () => {
+		const a = decodeMessage(encodePayload({ ok: true, drop: undefined }))
+		const b = decodeMessage(encodePayload({ ok: true }))
+		expect(a.id).toBeTypeOf('string')
+		expect(b.id).toBeTypeOf('string')
+		expect(a.id).not.toBe(b.id)
+		expect(a.value).toEqual({ ok: true })
+		// Top-level undefined, array undefined, and custom toJSON fall back cleanly.
+		expect(decodeMessage(encodePayload(undefined, 'u')).value).toBeUndefined()
+		expect(
+			decodeMessage(encodePayload([1, undefined, 3], 'arr')).value
+		).toEqual([1, undefined, 3])
+		const nullProto = Object.assign(Object.create(null), { n: 7 })
+		expect(decodeMessage(encodePayload(nullProto, 'np')).value).toEqual({
+			n: 7
+		})
+		// Valid Dates take the single-pass fast path; Invalid Dates fall back cleanly.
+		const invalidDate = decodeMessage(
+			encodePayload({ at: new Date(Number.NaN) }, 'inv')
+		).value as { at: Date }
+		expect(invalidDate.at).toBeInstanceOf(Date)
+		expect(Number.isNaN(invalidDate.at.getTime())).toBe(true)
+		expect(snapshotKey({ n: 1 })).toBe('[{"n":1},[]]')
+		expect(snapshotKey({ at: new Date(0) })).toContain(
+			'1970-01-01T00:00:00.000Z'
+		)
 	})
 })
 

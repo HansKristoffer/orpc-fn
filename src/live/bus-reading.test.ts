@@ -180,4 +180,129 @@ describe('live runtime lifecycle', () => {
 		await expect(bus.publish({ docId: 'a' })).resolves.toBeUndefined()
 		expect(warnings).toContain('pubsub.publish_failed')
 	})
+
+	test('memoryTransport ring buffer wraps past maxLogSize in order and tracks listener stats', async () => {
+		const t = memoryTransport({ maxLogSize: 100 })
+		const unsubA = await t.subscribe('a', () => {})
+		const unsubB = await t.subscribe('b', () => {})
+		expect(t.stats()).toEqual({
+			channels: 2,
+			listeners: 2,
+			subscriberConnected: true
+		})
+		for (let i = 0; i < 250; i++) {
+			await t.publish([
+				{ channel: i % 2 === 0 ? 'a' : 'b', payload: JSON.stringify({ i }) }
+			])
+		}
+		const all = t.published()
+		expect(all).toHaveLength(100)
+		expect(all[0]).toEqual({ channel: 'a', event: { i: 150 } })
+		expect(all.at(-1)).toEqual({ channel: 'b', event: { i: 249 } })
+		expect(t.published('a')).toHaveLength(50)
+		t.clearPublished()
+		expect(t.published()).toEqual([])
+		await unsubA()
+		await unsubB()
+		expect(t.stats().listeners).toBe(0)
+	})
+
+	test('async event schemas validate once on valid payloads and reject invalid ones', async () => {
+		const t = memoryTransport({ maxLogSize: 0 })
+		const factory = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger: () => quiet,
+			pubsub: { transport: t }
+		})
+		let calls = 0
+		const asyncEvent = z
+			.object({ id: z.string(), ok: z.boolean() })
+			.superRefine(async (val, ctx) => {
+				calls++
+				await Promise.resolve()
+				if (!val.ok) {
+					ctx.addIssue({ code: 'custom', message: 'not ok' })
+				}
+			})
+		const bus = factory.createPubSub({
+			name: 'async.events',
+			authFn: true,
+			channel: 'async:1',
+			inputSchema: z.object({}),
+			eventSchema: asyncEvent
+		})
+		const stream = await bus.listen({})
+		await bus.publish({ id: '1', ok: true })
+		const next = await stream.next()
+		expect(next.value).toEqual({ id: '1', ok: true })
+		// One validation on publish, one on ingress (never doubled by sync-then-async retry).
+		expect(calls).toBe(2)
+		await expect(bus.publish({ id: '2', ok: false })).rejects.toThrow('not ok')
+		await stream.return(undefined)
+		await factory.shutdown()
+	})
+
+	test('concurrent backlog subscribers coalesce broker reads and share parsed entries', async () => {
+		const base = memoryTransport({ maxLogSize: 0 })
+		let backlogReads = 0
+		const transport = {
+			...base,
+			readBacklog: async (channel: string) => {
+				backlogReads++
+				return base.readBacklog(channel)
+			}
+		}
+		let parseErrors = 0
+		const factory = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger: () => quiet,
+			pubsub: {
+				transport,
+				onMetric: (m) => {
+					if (m.type === 'parseError' && m.stage === 'replay') parseErrors++
+				}
+			}
+		})
+		let parses = 0
+		const countedSchema = z.object({ n: z.number() }).transform((v) => {
+			parses++
+			return v
+		})
+		const bus = factory.createPubSub({
+			name: 'coalesced.replay',
+			authFn: true,
+			channel: 'storm:1',
+			useBacklog: true,
+			backlogSize: 20,
+			inputSchema: z.object({}),
+			eventSchema: countedSchema
+		})
+		await bus.publishMany(Array.from({ length: 10 }, (_, n) => ({ n })))
+		// Inject a malformed entry into the backlog to verify errors are not cached.
+		await base.publish([{ channel: 'storm:1', payload: '{bad-json' }], {
+			size: 20,
+			ttlSeconds: 30
+		})
+		parses = 0
+		const streams = await Promise.all(
+			Array.from({ length: 8 }, () => bus.listen({}))
+		)
+		const received = await Promise.all(
+			streams.map(async (s) => {
+				const out: number[] = []
+				for (let i = 0; i < 10; i++) out.push((await s.next()).value!.n)
+				await s.return(undefined)
+				return out
+			})
+		)
+		expect(backlogReads).toBe(1)
+		expect(parses).toBe(10)
+		expect(parseErrors).toBe(8)
+		for (const items of received) {
+			expect(items).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+		}
+		await factory.shutdown()
+	})
 })

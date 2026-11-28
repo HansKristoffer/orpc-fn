@@ -8,7 +8,6 @@ import {
 	useQuery,
 	useQueryClient
 } from '@tanstack/react-query'
-import { rpcJson } from './rpc-json.js'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
 	createInvalidationCoordinator,
@@ -17,7 +16,8 @@ import {
 	type InvalidationStreamOptions,
 	type LiveConnectionStatus,
 	type SubscriptionRunner,
-	seedQueryFn
+	seedQueryFn,
+	serializeInputKey
 } from './realtime.js'
 import { streamCall } from './stream-call.js'
 
@@ -50,10 +50,13 @@ export type UseOrpcSubscriptionOptions<TInput, TEvent> = {
 	pauseWhenUnfocused?: boolean | undefined
 }
 
-/** Stable key for subscription inputs, preserving Date/BigInt/Map/Set and key order. */
-function serializeInputKey(input: unknown): string {
-	const { json, meta } = rpcJson.serializeJson(input)
-	return hashKey([json, meta ?? []])
+/** Memoizes `serializeInputKey` across renders while `input` stays reference-equal. */
+function useSerializedInputKey(input: unknown): string {
+	const cached = useRef<{ input: unknown; key: string } | null>(null)
+	if (!cached.current || !Object.is(cached.current.input, input)) {
+		cached.current = { input, key: serializeInputKey(input, hashKey) }
+	}
+	return cached.current.key
 }
 
 const subscribeFocus = (listener: () => void) =>
@@ -108,7 +111,7 @@ export function useOrpcSubscription<TInput, TEvent>(
 		})
 	}
 	const runner = runnerRef.current
-	const serializedInput = serializeInputKey(input)
+	const serializedInput = useSerializedInputKey(input)
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a changed input resubscribes
 	useEffect(() => {
@@ -254,7 +257,7 @@ export function useLiveQuery<
 	) as TSubscriptionInput
 	// Scope by the subscription's own input key so changing `input` without
 	// changing `subscriptionInput` keeps routing events to the new queryKey.
-	const subKeyHash = serializeInputKey(subInput)
+	const subKeyHash = useSerializedInputKey(subInput)
 	const latest = useRef({ raw, subKeyHash, options })
 	latest.current = { raw, subKeyHash, options }
 

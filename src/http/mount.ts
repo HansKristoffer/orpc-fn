@@ -32,6 +32,11 @@ import {
 	errorStatusOf,
 	isExpectedWithStatusMap
 } from '../expected-client-error.js'
+import {
+	fitsUnderBytes,
+	hasHeaderToken,
+	MIN_COMPRESS_BYTES
+} from './compression.js'
 import { allOf, type ProcedureFilter } from '../meta.js'
 import type { OpenApiComponents } from '../openapi.js'
 import {
@@ -323,19 +328,54 @@ export function formatServerTiming(
 	totalMs: number,
 	timing: Record<string, number | undefined>
 ): string {
-	const parts = [`total;dur=${totalMs.toFixed(2)}`]
-	for (const [key, value] of Object.entries(timing)) {
+	let result = `total;dur=${totalMs.toFixed(2)}`
+	for (const key in timing) {
+		const value = timing[key]
 		if (value !== undefined) {
-			parts.push(`${key.replace(/_ms$/, '')};dur=${value.toFixed(2)}`)
+			const name = key.endsWith('_ms') ? key.slice(0, -3) : key
+			result += `, ${name};dur=${value.toFixed(2)}`
 		}
 	}
-	return parts.join(', ')
+	return result
+}
+
+/** Fast pathname extraction for ordinary HTTP URLs and relative paths; falls back to `new URL`. */
+export function pathnameOf(url: string): string {
+	let start: number
+	if (url.charCodeAt(0) === 47 /* '/' */) {
+		if (url.charCodeAt(1) === 47 /* '//' */) {
+			return new URL(url, 'http://localhost').pathname
+		}
+		start = 0
+	} else {
+		const scheme = url.indexOf('://')
+		if (scheme === -1) return new URL(url, 'http://localhost').pathname
+		start = url.indexOf('/', scheme + 3)
+		if (start === -1) return '/'
+	}
+	let end = url.length
+	const query = url.indexOf('?', start)
+	if (query !== -1 && query < end) end = query
+	const hash = url.indexOf('#', start)
+	if (hash !== -1 && hash < end) end = hash
+	const slice = url.slice(start, end)
+	if (slice.includes('..') || slice.includes('\\') || slice.includes('/./')) {
+		return new URL(url, 'http://localhost').pathname
+	}
+	return slice
+}
+
+/** Builds a pre-normalized prefix predicate so per-request checks avoid regex and string allocations. */
+export function prefixMatcher(prefix: Path): (path: string) => boolean {
+	const base = prefix.replace(/\/+$/, '')
+	if (base === '') return () => true
+	const baseWithSlash = `${base}/`
+	return (path) => path === base || path.startsWith(baseWithSlash)
 }
 
 /** Whether `path` is `prefix` or below it, as oRPC's handlers match. */
 export function matchesPrefix(path: string, prefix: Path): boolean {
-	const base = prefix.replace(/\/+$/, '')
-	return base === '' || path === base || path.startsWith(`${base}/`)
+	return prefixMatcher(prefix)(path)
 }
 
 const MOUNT_REQUEST = Symbol('orpc-fn.mountRequest')
@@ -344,6 +384,8 @@ type MountRequest = {
 	timing: RequestTiming
 	/** Set when the body exceeded `maxBodySize` (see {@link bodyLimitPlugin}). */
 	bodyTooLarge?: boolean
+	/** Set when a JSON body is guaranteed below `MIN_COMPRESS_BYTES`. */
+	skipCompression?: boolean
 	/** The procedure matched before the body was read, for a per-procedure limit. */
 	bodyLimitFor?: BodyLimitRequest
 }
@@ -352,6 +394,11 @@ const mountRequestOf = (context: Context): MountRequest | undefined =>
 	(context as Record<symbol, unknown>)[MOUNT_REQUEST] as
 		| MountRequest
 		| undefined
+
+/** Whether `mountPlugin` already proved this response is too small to compress. */
+export function shouldSkipCompression(context: Context): boolean {
+	return mountRequestOf(context)?.skipCompression === true
+}
 
 /**
  * Builds the context for one request: the base context, the app's factory
@@ -371,17 +418,23 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 	const headers = options.normalizeHeaders
 		? options.normalizeHeaders(rawHeaders)
 		: rawHeaders
-	const context = options.context
-		? await options.context(request, { headers, timing })
-		: { headers, timing }
-	if (context instanceof Response) return context
-
 	const invocation: InvocationTiming = {
 		procedureMs: 0,
 		calls: 0,
 		running: newOverlap()
 	}
 	const mountRequest: MountRequest = { started, timing }
+	if (!options.context) {
+		return {
+			headers,
+			timing,
+			[REQUEST_TIMING]: invocation,
+			[MOUNT_REQUEST]: mountRequest
+		} as unknown as InferRouterInitialContext<R>
+	}
+	const context = await options.context(request, { headers, timing })
+	if (context instanceof Response) return context
+
 	// The symbols ride along with the app's context; oRPC passes them through.
 	return {
 		...context,
@@ -395,10 +448,10 @@ function isEventIterator(body: unknown): boolean {
 	return (
 		typeof body === 'object' &&
 		body !== null &&
-		!(body instanceof ReadableStream) &&
 		typeof (body as { [Symbol.asyncIterator]?: unknown })[
 			Symbol.asyncIterator
-		] === 'function'
+		] === 'function' &&
+		!(body instanceof ReadableStream)
 	)
 }
 
@@ -432,8 +485,7 @@ function exposeHeader(
 	if (existing === undefined) return name
 	const flat = Array.isArray(existing) ? existing.join(', ') : existing
 	if (!flat.trim()) return name
-	const parts = flat.split(',').map((part) => part.trim().toLowerCase())
-	if (parts.includes('*') || parts.includes(name.toLowerCase())) return flat
+	if (hasHeaderToken(flat, name.toLowerCase())) return flat
 	return `${flat}, ${name}`
 }
 
@@ -463,26 +515,51 @@ function mountPlugin<T extends Context>(
 				const response = request?.bodyTooLarge
 					? bodyTooLargeResponse(result.response, statusMap)
 					: result.response
+				const isSse = isEventIterator(response.body)
+				if (
+					request &&
+					!isSse &&
+					response.body !== undefined &&
+					!(response.body instanceof ReadableStream) &&
+					!(response.body instanceof Blob) &&
+					!(response.body instanceof FormData) &&
+					!(response.body instanceof URLSearchParams) &&
+					fitsUnderBytes(response.body, MIN_COMPRESS_BYTES - 1)
+				) {
+					request.skipCompression = true
+				}
+				const addTiming = serverTiming && request !== undefined
+				if (!addTiming && !isSse) {
+					return response === result.response
+						? result
+						: { matched: true, response }
+				}
+
 				const headers = { ...response.headers }
-				const context = interceptor.context as Record<symbol, unknown>
-				if (serverTiming && request) {
-					const invocation = context[REQUEST_TIMING] as
-						| InvocationTiming
-						| undefined
+				if (addTiming) {
+					const invocation = (interceptor.context as Record<symbol, unknown>)[
+						REQUEST_TIMING
+					] as InvocationTiming | undefined
 					const elapsed = performance.now() - request.started
-					headers['server-timing'] = isStreamedBatch(interceptor, response)
-						? // Its calls are still running: only what is already final.
-							formatFirstResult(elapsed, request.timing.queue_ms)
-						: formatServerTiming(elapsed, {
-								...request.timing,
-								handler_ms: invocation?.procedureMs
-							})
+					if (isStreamedBatch(interceptor, response)) {
+						// Its calls are still running: only what is already final.
+						headers['server-timing'] = formatFirstResult(
+							elapsed,
+							request.timing.queue_ms
+						)
+					} else {
+						const baseTiming = formatServerTiming(elapsed, request.timing)
+						headers['server-timing'] =
+							invocation !== undefined
+								? `${baseTiming}, handler;dur=${invocation.procedureMs.toFixed(2)}`
+								: baseTiming
+					}
 					headers['access-control-expose-headers'] = exposeHeader(
 						headers['access-control-expose-headers'],
 						'Server-Timing'
 					)
 				}
-				if (isEventIterator(response.body)) {
+				if (isSse) {
 					headers['cache-control'] = 'no-cache'
 					headers['x-accel-buffering'] = 'no'
 				}
@@ -497,40 +574,52 @@ function mountPlugin<T extends Context>(
 	}
 }
 
+const MAX_BODY_LIMITERS = 256
+
 /**
- * oRPC's `RequestLimitHandlerPlugin` with a limit chosen per request. The
- * handler matches a procedure before it reads the body, so the limit is
- * decided at the first read: by then a single call has its procedure, and
- * a batch, which oRPC's batch plugin reads first and matches by header
- * alone, has none. It also tells {@link mountPlugin} that it refused the
- * body; the mark rides in the context, which plugins copy but keep.
+ * oRPC's `RequestLimitHandlerPlugin` with a limit chosen per request. For a
+ * fixed numeric limit, uses oRPC's plugin directly with zero extra wrapping.
+ * For a function limit, decides at the first read: by then a single call has
+ * its procedure, and a batch (matched by header alone) has none.
  */
 function bodyLimitPlugin<T extends Context>(
 	maxBodySize: MaxBodySize
 ): Plugin<T> {
+	const markTooLarge = ({ context }: { context: T }) => {
+		const request = mountRequestOf(context)
+		if (request) request.bodyTooLarge = true
+		return new ORPCError('PAYLOAD_TOO_LARGE')
+	}
+	if (typeof maxBodySize === 'number') {
+		return new RequestLimitHandlerPlugin<T>({
+			maxBodySize,
+			error: markTooLarge
+		})
+	}
+
 	type Routing = (
 		options: RoutingInterceptorOptions<T>
 	) => Promise<StandardHandlerHandleResult>
-	// oRPC's plugin fixes its limit when it is built: one per distinct limit.
+	// oRPC's plugin fixes its limit when it is built: cache up to 256 distinct
+	// limits so dynamic per-tenant limits cannot grow unboundedly.
 	const limiters = new Map<number, Routing>()
 	const limiterFor = (limit: number): Routing => {
 		let limiter = limiters.get(limit)
 		if (!limiter) {
 			const plugin = new RequestLimitHandlerPlugin<T>({
 				maxBodySize: limit,
-				error: ({ context }) => {
-					const request = mountRequestOf(context)
-					if (request) request.bodyTooLarge = true
-					return new ORPCError('PAYLOAD_TOO_LARGE')
-				}
+				error: markTooLarge
 			})
 			;[limiter] = plugin.init({}).routingInterceptors as [Routing]
+			if (limiters.size >= MAX_BODY_LIMITERS) {
+				const oldest = limiters.keys().next().value
+				if (oldest !== undefined) limiters.delete(oldest)
+			}
 			limiters.set(limit, limiter)
 		}
 		return limiter
 	}
 	const limitOf = (request: BodyLimitRequest | undefined): number => {
-		if (typeof maxBodySize === 'number') return maxBodySize
 		const limit = maxBodySize(request ?? { procedure: undefined, path: [] })
 		if (typeof limit !== 'number' || !(limit > 0))
 			// Not a TypeError: oRPC answers a body that fails to decode with 400.
@@ -581,19 +670,16 @@ function bodyLimitPlugin<T extends Context>(
 			return {
 				...options,
 				routingInterceptors: [routing, ...(options.routingInterceptors ?? [])],
-				interceptors:
-					typeof maxBodySize === 'number'
-						? options.interceptors
-						: [
-								({ next, context, procedure, path }) => {
-									const request = mountRequestOf(context)
-									// The first match only: a batch's calls come after its body.
-									if (request && !request.bodyLimitFor)
-										request.bodyLimitFor = { procedure, path }
-									return next()
-								},
-								...(options.interceptors ?? [])
-							]
+				interceptors: [
+					({ next, context, procedure, path }) => {
+						const request = mountRequestOf(context)
+						// The first match only: a batch's calls come after its body.
+						if (request && !request.bodyLimitFor)
+							request.bodyLimitFor = { procedure, path }
+						return next()
+					},
+					...(options.interceptors ?? [])
+				]
 			}
 		}
 	}
@@ -640,7 +726,11 @@ export type HandlerRuntime<R extends AnyRouter, H> = {
 	>
 }
 
-export type Mount<H> = { prefix: Path; handler: () => H | Promise<H> }
+export type Mount<H> = {
+	prefix: Path
+	matches: (path: string) => boolean
+	handler: () => H | Promise<H>
+}
 
 /**
  * Validates the options and builds the RPC and OpenAPI handlers (the latter
@@ -756,13 +846,18 @@ export function createMounts<R extends AnyRouter, H>(
 				})
 			)
 		const handler = runtime.rpc(router, handlerOptions(extra))
-		mounts.push({ prefix: options.rpcPrefix, handler: () => handler })
+		mounts.push({
+			prefix: options.rpcPrefix,
+			matches: prefixMatcher(options.rpcPrefix),
+			handler: () => handler
+		})
 	}
 
 	for (const { surface: openapi, pages } of surfaces) {
 		let loading: Promise<H> | undefined
 		mounts.push({
 			prefix: openapi.prefix,
+			matches: prefixMatcher(openapi.prefix),
 			handler: () => {
 				loading ??= createOpenApiHandler(
 					router,

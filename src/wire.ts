@@ -2,9 +2,8 @@
 // without a client: a Playwright `page.route` mock, a `page.request` call.
 // JSON bodies only. A `File` travels as multipart form data, a returned
 // `Blob` as its raw bytes, a stream as an event stream; none has a JSON body.
-import { ORPCError, RPCJsonSerializer } from '@orpc/client'
-
-const serializer = /* @__PURE__ */ new RPCJsonSerializer()
+import { ORPCError } from '@orpc/client'
+import { rpcJson } from './rpc-json.js'
 
 /** One call of a batch request: `url` is the procedure's path, `/rpc/order/get`. */
 export type RpcBatchCall = { id: string; url: string; input: unknown }
@@ -24,7 +23,7 @@ type BatchMessage = {
 
 function toEnvelope(value: unknown, what: string): Envelope | undefined {
 	if (value === undefined) return undefined
-	const { json, meta, blobs } = serializer.serializeJson(
+	const { json, meta, blobs } = rpcJson.serializeJson(
 		value instanceof ORPCError ? value.toJSON() : value
 	)
 	if (blobs?.length)
@@ -41,7 +40,8 @@ function fromEnvelope(envelope: unknown, what: string): unknown {
 	const { json, meta } = envelope as Envelope
 	if (meta !== undefined && !Array.isArray(meta))
 		throw new TypeError(`orpc-fn: ${what} is not an oRPC body ({ json, meta })`)
-	return serializer.deserializeJson({ json, meta })
+	if (!meta || meta.length === 0) return json
+	return rpcJson.deserializeJson({ json, meta })
 }
 
 /** A body as text, or already parsed (`postDataJSON()`, `response.json()`). */

@@ -18,6 +18,16 @@ export type ToolErrorOptions = {
 	) => string
 }
 
+/** Formats an expected error as `CODE: message` plus one `path: message` line per validation issue. */
+export function formatExpectedError(error: unknown): string {
+	const code = errorCodeOf(error)
+	const message = errorMessageOf(error)
+	const header = code ? `${code}: ${message}` : message
+	const issues = issuesOf(error)
+	if (issues.length === 0) return header
+	return `${header}\n${issues.map(formatIssue).join('\n')}`
+}
+
 /**
  * An expected error reads `CODE: message`, then one `path: message` line per
  * validation issue, so the model can fix its arguments. Anything else reads
@@ -43,10 +53,5 @@ export function toolErrorText(
 	}
 	if (options.formatError) return options.formatError(error, { tool, expected })
 	if (!expected) return `${tool} failed unexpectedly. The error was reported.`
-	const code = errorCodeOf(error)
-	const message = errorMessageOf(error)
-	return [
-		code ? `${code}: ${message}` : message,
-		...issuesOf(error).map(formatIssue)
-	].join('\n')
+	return formatExpectedError(error)
 }

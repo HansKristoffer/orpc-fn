@@ -1,13 +1,18 @@
-import {
-	type BuilderChain,
-	createProcedureAssembler
-} from './assemble-procedure.js'
-import { isAsyncIteratorObject } from './stream.js'
-import { normalizeRoute } from './route-options.js'
-import type { AnyProcedureContract } from '@orpc/contract'
+import type {
+	AnyMetaPlugin,
+	AnyProcedureContract,
+	AnySchema,
+	ErrorMap,
+	ORPCErrorConstructorMap
+} from '@orpc/contract'
 import { type AnyProcedure, ORPCError, os } from '@orpc/server'
-import { decorateProcedure, procedureDefinition } from './compatibility.js'
 import { type BoundCall, createBoundCall } from './bound-call.js'
+import {
+	decorateProcedure,
+	fnMetaPlugin,
+	openapiMetaPlugin,
+	procedureDefinition
+} from './compatibility.js'
 import { isExpectedClientError, markExpected } from './expected-client-error.js'
 import { createFnLive, fnLivePatch, type GuardRunner } from './live/fn-live.js'
 // `FnFactory` takes these from the `orpc-fn/live` entry, not their own files:
@@ -17,11 +22,16 @@ import type { CreatePublisher, CreatePubSub, FnLive } from './live/index.js'
 import { createLiveRuntime, type PubSubRuntimeOptions } from './live/pub-sub.js'
 import {
 	createDefaultLogger,
-	protectLogger,
 	type FnLogger,
-	type LogAttributes
+	type LogAttributes,
+	protectLogger
 } from './logger.js'
-import { type FnMeta, type FnMetaOf, readFnMeta } from './meta.js'
+import {
+	type FnMeta,
+	type FnMetaOf,
+	readFnMeta,
+	type StoredFnMeta
+} from './meta.js'
 import {
 	type AttributeValue,
 	createTracing,
@@ -31,6 +41,9 @@ import {
 	type SpanLike,
 	type SpanOf
 } from './otel.js'
+import { normalizeRoute } from './route-options.js'
+import { createRouter } from './router.js'
+import { isAsyncIteratorObject, isPromiseLike } from './stream.js'
 import {
 	EXTRAS_OVERRIDE,
 	enterOverlap,
@@ -38,15 +51,11 @@ import {
 	leaveOverlap,
 	REQUEST_TIMING
 } from './timing.js'
-import { createRouter } from './router.js'
 import {
-	type ProcedureHookParams,
-	type ProcedureSpecOf,
+	type BuilderLike,
 	type CompletedHookEvent,
 	type CurrentContextOf,
-	type BuilderLike,
 	type FiniteExtras,
-	type ScopedExtrasGuard,
 	type Fn,
 	type FnCompletedEvent,
 	type FnDefinition,
@@ -54,10 +63,29 @@ import {
 	type GuardOptions,
 	type GuardParams,
 	type MaybePromise,
+	type ProcedureHookParams,
+	type ProcedureSpecOf,
 	type RejectKeys,
 	RESERVED_OPTION_KEYS,
-	type ReservedOptionKey
+	type ReservedOptionKey,
+	type ScopedExtrasGuard
 } from './types.js'
+
+type BuilderChain = {
+	meta(...plugins: AnyMetaPlugin[]): BuilderChain
+	input(schema: AnySchema): BuilderChain
+	output(schema: AnySchema): BuilderChain
+	errors(errors: ErrorMap): BuilderChain
+	handler(
+		handler: (options: {
+			input: unknown
+			context: Record<string | symbol, unknown>
+			signal?: AbortSignal
+			lastEventId?: string
+			errors: ORPCErrorConstructorMap<ErrorMap>
+		}) => unknown
+	): AnyProcedure
+}
 
 /** `CreateFnOptions` with the generics erased: what the implementation reads. */
 type RuntimeOptions = {
@@ -89,6 +117,7 @@ type RuntimeOptions = {
 }
 
 const INVOCATION = Symbol('orpc-fn.invocation')
+const RESERVED_OPTION_SET: ReadonlySet<string> = new Set(RESERVED_OPTION_KEYS)
 const HANDLER_PARAM_KEYS = [
 	'input',
 	'context',
@@ -100,12 +129,14 @@ const HANDLER_PARAM_KEYS = [
 	'lastEventId'
 ] as const
 
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-	return (
-		typeof value === 'object' &&
-		value !== null &&
-		typeof (value as PromiseLike<unknown>).then === 'function'
-	)
+function assertNoReservedExtra(extra: object): void {
+	for (const reserved of HANDLER_PARAM_KEYS) {
+		if (Object.hasOwn(extra, reserved)) {
+			throw new TypeError(
+				`orpc-fn: extra "${reserved}" shadows a handler parameter`
+			)
+		}
+	}
 }
 
 /** What `routePolicy` sees of each route when it is defined. */
@@ -415,7 +446,7 @@ export function createFn<
 	for (const guard of Object.keys(guards)) {
 		if (typeof guards[guard] !== 'function')
 			throw new TypeError(`orpc-fn: guard ${guard} must be a function`)
-		if ((RESERVED_OPTION_KEYS as readonly string[]).includes(guard)) {
+		if (RESERVED_OPTION_SET.has(guard)) {
 			throw new Error(
 				`orpc-fn: guard "${guard}" reuses a route option name; rename it`
 			)
@@ -456,10 +487,9 @@ export function createFn<
 		return key
 	}
 
-	const buildProcedure = createProcedureAssembler(
-		runtime.procedures,
-		resolveKey
-	)
+	const hasCustomLogger = runtime.logger !== undefined
+	const hasCompletedObserver =
+		hasCustomLogger || runtime.onCompleted !== undefined
 
 	type Invocation = {
 		span: SpanLike | undefined
@@ -486,12 +516,18 @@ export function createFn<
 			guardChecks
 		} = normalizeRoute(routeOptions, isGuard, allowedTags)
 		const key = resolveKey(procedure, name)
+		let builder = runtime.procedures[key]
+		if (!builder) throw new Error(`orpc-fn: unknown procedure "${key}"`)
+
 		const staticGuards = Object.fromEntries(guardChecks)
 		const resolverEntries = Object.entries(guardResolvers)
 		const dynamicGuards = resolverEntries.map(([guard]) => guard)
 		const hasStaticGuards = guardChecks.length > 0
 		const hasDynamicGuards = resolverEntries.length > 0
+		const hasGuards = hasStaticGuards || hasDynamicGuards
 		const scopedExtras = runtime.extrasByProcedure?.[key]
+		const hasExtraFactories =
+			runtime.extras !== undefined || scopedExtras !== undefined
 		runtime.routePolicy?.({
 			name,
 			procedure: key,
@@ -501,138 +537,258 @@ export function createFn<
 			stream,
 			tags: (route.tags as string[] | undefined) ?? []
 		})
+
 		/** The route's static, then resolved, guards: before the handler, and before each live update. */
-		const runGuards = async ({
-			input,
-			context,
-			signal
-		}: {
-			input: unknown
-			context: unknown
-			signal: AbortSignal | undefined
-		}) => {
-			let checks: readonly [string, unknown][] = guardChecks
-			if (hasDynamicGuards) {
-				const resolved: Array<[string, unknown]> = [...guardChecks]
-				for (const [guard, resolver] of resolverEntries) {
-					const value = await resolver({ input, context, signal })
-					if (value !== undefined) resolved.push([guard, value])
-				}
-				checks = resolved
-			}
-			for (const [guard, value] of checks) {
-				const rawResult = guards[guard]?.(value, {
-					context,
-					input,
-					name,
-					procedure: key,
-					meta,
-					signal
+		const validateGuardResult = (guard: string, result: unknown) => {
+			if (result === false)
+				throw new ORPCError('FORBIDDEN', {
+					message: `Guard "${guard}" denied this call`
 				})
-				const result = isPromiseLike(rawResult) ? await rawResult : rawResult
-				if (result === false)
-					throw new ORPCError('FORBIDDEN', {
-						message: `Guard "${guard}" denied this call`
-					})
-				if (result !== undefined && result !== true)
-					throw new TypeError(
-						`orpc-fn: guard "${guard}" must return void or boolean`
-					)
-			}
+			if (result !== undefined && result !== true)
+				throw new TypeError(
+					`orpc-fn: guard "${guard}" must return void or boolean`
+				)
 		}
-		const built = buildProcedure({
+		const runGuards: GuardRunner | undefined = hasGuards
+			? ({ input: callInput, context, signal }) => {
+					const guardParams = {
+						context,
+						input: callInput,
+						name,
+						procedure: key,
+						meta,
+						signal
+					}
+					const runDynamicFrom = (start: number): MaybePromise<void> => {
+						for (let i = start; i < resolverEntries.length; i++) {
+							const [guard, resolver] = resolverEntries[i]!
+							const raw = resolver({ input: callInput, context, signal })
+							if (isPromiseLike(raw)) {
+								return (async () => {
+									const value = await raw
+									if (value !== undefined) {
+										const res = guards[guard]?.(value, guardParams)
+										validateGuardResult(
+											guard,
+											isPromiseLike(res) ? await res : res
+										)
+									}
+									await runDynamicFrom(i + 1)
+								})()
+							}
+							if (raw !== undefined) {
+								const res = guards[guard]?.(raw, guardParams)
+								if (isPromiseLike(res)) {
+									return (async () => {
+										validateGuardResult(guard, await res)
+										await runDynamicFrom(i + 1)
+									})()
+								}
+								validateGuardResult(guard, res)
+							}
+						}
+					}
+					for (let i = 0; i < guardChecks.length; i++) {
+						const [guard, value] = guardChecks[i]!
+						const rawResult = guards[guard]?.(value, guardParams)
+						if (isPromiseLike(rawResult)) {
+							return (async () => {
+								validateGuardResult(guard, await rawResult)
+								for (let j = i + 1; j < guardChecks.length; j++) {
+									const [nextGuard, nextValue] = guardChecks[j]!
+									const nextRaw = guards[nextGuard]?.(nextValue, guardParams)
+									validateGuardResult(
+										nextGuard,
+										isPromiseLike(nextRaw) ? await nextRaw : nextRaw
+									)
+								}
+								if (hasDynamicGuards) await runDynamicFrom(0)
+							})()
+						}
+						validateGuardResult(guard, rawResult)
+					}
+					if (hasDynamicGuards) return runDynamicFrom(0)
+				}
+			: undefined
+
+		const stored: StoredFnMeta = {
 			name,
 			procedure: key,
-			route,
 			meta,
-			guards: staticGuards,
-			dynamicGuards,
-			input,
-			output,
 			stream,
-			...(errors ? { errors } : {}),
-			handler: async (params) => {
-				const { context, signal } = params
-				const state = context[INVOCATION] as Invocation
-				const overrides = context[EXTRAS_OVERRIDE] as object | undefined
-				state.context = context
-				state.input = params.input
-				state.handlerStarted = true
-				if (runtime.spanAttributes) {
-					try {
-						const attributes = runtime.spanAttributes({
-							context,
-							name,
-							procedure: key,
-							meta
-						})
-						if (attributes) {
-							for (const [attribute, value] of Object.entries(attributes))
-								if (value !== undefined)
-									state.span?.setAttribute(attribute, value)
-						}
-					} catch (error) {
-						state.logger.warn('spanAttributes hook failed', {
-							error: errorMessageOf(error)
-						})
-					}
-				}
-				if (hasStaticGuards || hasDynamicGuards)
-					await runGuards({ input: params.input, context, signal })
-				let shared: unknown
-				let scoped: unknown
-				if (runtime.extras || scopedExtras) {
-					const extraParams = {
-						context,
-						span: state.span,
-						signal,
-						name,
-						procedure: key
-					}
-					if (runtime.extras) {
-						const maybeShared = runtime.extras(extraParams)
-						shared = isPromiseLike(maybeShared)
-							? await maybeShared
-							: maybeShared
-					}
-					if (scopedExtras) {
-						const maybeScoped = scopedExtras(extraParams)
-						scoped = isPromiseLike(maybeScoped)
-							? await maybeScoped
-							: maybeScoped
-					}
-				}
-				const hasExtras =
-					shared !== undefined ||
-					scoped !== undefined ||
-					overrides !== undefined
-				let extras: object | undefined
-				if (hasExtras) {
-					extras = {
-						...(shared as object | undefined),
-						...(scoped as object | undefined),
-						...overrides
-					}
-					for (const reserved of HANDLER_PARAM_KEYS) {
-						if (Object.hasOwn(extras, reserved))
-							throw new TypeError(
-								`orpc-fn: extra "${reserved}" shadows a handler parameter`
-							)
-					}
-				}
+			guards: staticGuards,
+			dynamicGuards
+		}
+		builder = builder.meta(
+			openapiMetaPlugin({ operationId: name, ...route }),
+			fnMetaPlugin(stored)
+		)
+		if (errors) builder = builder.errors(errors)
+		if (input) builder = builder.input(input)
+		if (output) builder = builder.output(output)
+
+		const invokeHandler = (
+			params: {
+				input: unknown
+				context: Record<string | symbol, unknown>
+				signal?: AbortSignal
+				lastEventId?: string
+				errors: ORPCErrorConstructorMap<ErrorMap>
+			},
+			state: Invocation,
+			shared: object | undefined,
+			scoped: object | undefined,
+			overrides: object | undefined
+		) => {
+			if (overrides !== undefined) assertNoReservedExtra(overrides)
+			const boundCall = createBoundCall(params.context, params.signal, tracing)
+			if (
+				shared === undefined &&
+				scoped === undefined &&
+				overrides === undefined
+			) {
 				return handler({
-					...extras,
 					input: params.input,
-					context,
-					call: createBoundCall(context, signal, tracing),
-					signal,
+					context: params.context,
+					call: boundCall,
+					signal: params.signal,
 					span: state.span,
 					logger: state.logger,
 					errors: params.errors,
 					lastEventId: params.lastEventId
 				})
 			}
+			return handler({
+				...shared,
+				...scoped,
+				...overrides,
+				input: params.input,
+				context: params.context,
+				call: boundCall,
+				signal: params.signal,
+				span: state.span,
+				logger: state.logger,
+				errors: params.errors,
+				lastEventId: params.lastEventId
+			})
+		}
+
+		const runAfterGuards = (
+			params: {
+				input: unknown
+				context: Record<string | symbol, unknown>
+				signal?: AbortSignal
+				lastEventId?: string
+				errors: ORPCErrorConstructorMap<ErrorMap>
+			},
+			state: Invocation,
+			overrides: object | undefined
+		): unknown => {
+			if (!hasExtraFactories) {
+				return invokeHandler(params, state, undefined, undefined, overrides)
+			}
+			const extraParams = {
+				context: params.context,
+				span: state.span,
+				signal: params.signal,
+				name,
+				procedure: key
+			}
+			const maybeShared = runtime.extras?.(extraParams)
+			if (isPromiseLike(maybeShared)) {
+				return (async () => {
+					const shared = (await maybeShared) as object | undefined
+					if (shared !== undefined) assertNoReservedExtra(shared)
+					let scoped: object | undefined
+					if (scopedExtras) {
+						const maybeScoped = scopedExtras(extraParams)
+						scoped = (
+							isPromiseLike(maybeScoped) ? await maybeScoped : maybeScoped
+						) as object | undefined
+						if (scoped !== undefined) assertNoReservedExtra(scoped)
+					}
+					return invokeHandler(params, state, shared, scoped, overrides)
+				})()
+			}
+			const shared = maybeShared as object | undefined
+			if (shared !== undefined) assertNoReservedExtra(shared)
+			if (!scopedExtras) {
+				return invokeHandler(params, state, shared, undefined, overrides)
+			}
+			const maybeScoped = scopedExtras(extraParams)
+			if (isPromiseLike(maybeScoped)) {
+				return maybeScoped.then((resolved) => {
+					const scoped = resolved as object | undefined
+					if (scoped !== undefined) assertNoReservedExtra(scoped)
+					return invokeHandler(params, state, shared, scoped, overrides)
+				})
+			}
+			const scoped = maybeScoped as object | undefined
+			if (scoped !== undefined) assertNoReservedExtra(scoped)
+			return invokeHandler(params, state, shared, scoped, overrides)
+		}
+
+		const built = builder.handler((params) => {
+			const { context, signal } = params
+			const state = context[INVOCATION] as Invocation
+			const overrides = context[EXTRAS_OVERRIDE] as object | undefined
+			state.context = context
+			state.input = params.input
+			state.handlerStarted = true
+
+			if (runtime.spanAttributes) {
+				try {
+					const attributes = runtime.spanAttributes({
+						context,
+						name,
+						procedure: key,
+						meta
+					})
+					const activeSpan = state.span
+					if (attributes && activeSpan) {
+						for (const attribute in attributes) {
+							const value = attributes[attribute]
+							if (value !== undefined) activeSpan.setAttribute(attribute, value)
+						}
+					}
+				} catch (error) {
+					state.logger.warn('spanAttributes hook failed', {
+						error: errorMessageOf(error)
+					})
+				}
+			}
+
+			if (runGuards) {
+				const guardResult = runGuards({
+					input: params.input,
+					context,
+					signal
+				})
+				if (isPromiseLike(guardResult)) {
+					return guardResult.then(() =>
+						runAfterGuards(params, state, overrides)
+					)
+				}
+			}
+			return runAfterGuards(params, state, overrides)
 		})
+
+		const checkStreamOutput = async (outputValue: unknown) => {
+			const isStreamOutput = isAsyncIteratorObject(outputValue)
+			if (isStreamOutput !== stream) {
+				if (isStreamOutput) {
+					try {
+						await (outputValue as AsyncIterator<unknown>).return?.()
+					} catch {
+						/* Release the unexpected stream. */
+					}
+				}
+				throw new TypeError(
+					`orpc-fn: ${name} returned a result inconsistent with stream; declare stream: true for iterators`
+				)
+			}
+		}
+
 		// Prepending middleware shifts oRPC's validation indexes, covering auth,
 		// input validation, output validation, and the final stream lifetime.
 		const decorated = decorateProcedure(
@@ -646,37 +802,83 @@ export function createFn<
 						context,
 						handlerStarted: false
 					}
+					if (!tracing.enabled && !stream) {
+						if (hasCustomLogger) state.logger = createLogger('fn', undefined)
+						const ctxMap = context as Record<symbol, unknown>
+						const requestTiming = ctxMap[INVOCATION]
+							? undefined
+							: (ctxMap[REQUEST_TIMING] as InvocationTiming | undefined)
+						let outputValue: unknown
+						try {
+							if (requestTiming) enterOverlap(requestTiming.running)
+							try {
+								const nextResult = await next({
+									context: { [INVOCATION]: state }
+								})
+								outputValue = nextResult.output
+								if (isAsyncIteratorObject(outputValue)) {
+									await checkStreamOutput(outputValue)
+								}
+							} finally {
+								if (requestTiming) {
+									requestTiming.procedureMs += leaveOverlap(
+										requestTiming.running
+									)
+									requestTiming.calls++
+								}
+							}
+						} catch (error) {
+							logCompleted(state.logger, {
+								name,
+								procedure: key,
+								durationMs:
+									Math.round((performance.now() - started) * 100) / 100,
+								success: false,
+								error,
+								input: state.input,
+								context: state.context,
+								span: undefined,
+								meta,
+								handlerStarted: state.handlerStarted
+							})
+							throw error
+						}
+						if (hasCompletedObserver) {
+							logCompleted(state.logger, {
+								name,
+								procedure: key,
+								durationMs:
+									Math.round((performance.now() - started) * 100) / 100,
+								success: true,
+								error: undefined,
+								input: state.input,
+								context: state.context,
+								span: undefined,
+								meta,
+								handlerStarted: state.handlerStarted
+							})
+						}
+						return { output: outputValue, context }
+					}
 					const result = await tracing.inSpan(
 						name,
 						'SERVER',
 						async (span) => {
 							state.span = span
-							state.logger = createLogger('fn', span)
-							span?.setAttribute('fn.operation', name)
-							span?.setAttribute('fn.procedure', key)
+							if (hasCustomLogger) state.logger = createLogger('fn', span)
+							if (span) {
+								span.setAttribute('fn.operation', name)
+								span.setAttribute('fn.procedure', key)
+							}
 							// Nested calls run inside their caller's time.
-							const requestTiming = (context as Record<symbol, unknown>)[
-								INVOCATION
-							]
+							const ctxMap = context as Record<symbol, unknown>
+							const requestTiming = ctxMap[INVOCATION]
 								? undefined
-								: ((context as Record<symbol, unknown>)[REQUEST_TIMING] as
-										| InvocationTiming
-										| undefined)
+								: (ctxMap[REQUEST_TIMING] as InvocationTiming | undefined)
 							if (requestTiming) enterOverlap(requestTiming.running)
 							try {
 								const result = await next({ context: { [INVOCATION]: state } })
-								if (isAsyncIteratorObject(result.output) !== stream) {
-									if (isAsyncIteratorObject(result.output)) {
-										try {
-											await result.output.return?.()
-										} catch {
-											/* Release the unexpected stream. */
-										}
-									}
-									throw new TypeError(
-										`orpc-fn: ${name} returned a result inconsistent with stream; declare stream: true for iterators`
-									)
-								}
+								await checkStreamOutput(result.output)
 								return result.output
 							} finally {
 								if (requestTiming) {
@@ -688,14 +890,18 @@ export function createFn<
 							}
 						},
 						(span, ...error) => {
+							const success = error.length === 0
+							// Default logger ignores info logs; skip completion work when nothing observes a success.
+							if (success && !span && !hasCompletedObserver) return
 							const durationMs =
 								Math.round((performance.now() - started) * 100) / 100
 							span?.setAttribute('fn.duration_ms', durationMs)
+							if (success && !hasCompletedObserver) return
 							logCompleted(state.logger, {
 								name,
 								procedure: key,
 								durationMs,
-								success: error.length === 0,
+								success,
 								error: error[0],
 								input: state.input,
 								context: state.context,
@@ -709,8 +915,7 @@ export function createFn<
 				})
 				.router({ route: built }).route
 		)
-		if (hasStaticGuards || hasDynamicGuards)
-			guardRunners.set(decorated, runGuards)
+		if (runGuards) guardRunners.set(decorated, runGuards)
 		return decorated
 	}
 
@@ -728,29 +933,33 @@ export function createFn<
 				observedContext = rest
 			}
 			try {
-				extra = runtime.onCompleted({ ...event, context: observedContext })
+				event.context = observedContext
+				extra = runtime.onCompleted(event)
 			} catch (hookError) {
 				logger.warn('onCompleted hook failed', {
 					error: errorMessageOf(hookError)
 				})
 			}
 		}
+		if (success && !hasCustomLogger) return
 		const expected = !success && isExpectedError(error)
 		const level = success ? 'info' : expected ? 'warn' : 'error'
-		logger[level]('fn.completed', {
-			...extra,
-			event: 'fn.completed',
-			operation: event.name,
-			procedure: event.procedure,
-			duration_ms: event.durationMs,
-			status: success ? 'success' : 'failed',
-			...(success
-				? {}
-				: errorAttributes(
-						error,
-						!(expected && runtime.errorMessages === 'unexpected')
-					))
-		})
+		const base: LogAttributes = extra ? { ...extra } : {}
+		base.event = 'fn.completed'
+		base.operation = event.name
+		base.procedure = event.procedure
+		base.duration_ms = event.durationMs
+		base.status = success ? 'success' : 'failed'
+		if (!success) {
+			Object.assign(
+				base,
+				errorAttributes(
+					error,
+					!(expected && runtime.errorMessages === 'unexpected')
+				)
+			)
+		}
+		logger[level]('fn.completed', base)
 	}
 
 	const live = createLiveRuntime({
