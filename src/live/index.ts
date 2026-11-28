@@ -22,6 +22,7 @@ export {
 	type FilterFn,
 	type ListenOptions,
 	type ObjectSchema,
+	type PublishBacklogConfig,
 	type Publisher,
 	type PublisherConfig,
 	type PublisherOptions,

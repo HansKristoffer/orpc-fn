@@ -1,26 +1,30 @@
 import type { Schema } from '@orpc/contract'
-import { type DecoratedProcedure, ORPCError } from '@orpc/server'
+import { ORPCError } from '@orpc/server'
 import type { ZodObject, ZodRawShape, ZodType, z } from 'zod/v4'
 import type { FnLogger } from '../logger.js'
-import type { FnBrand } from '../meta.js'
 import {
 	errorAttributes,
 	errorMessageOf,
 	type SpanLike,
 	type Tracing
 } from '../otel.js'
-import { onStreamEnd } from '../stream.js'
+import { isPromiseLike, onStreamEnd } from '../stream.js'
 import type {
-	FnContext,
+	BrandedProcedure,
 	FnDefinition,
-	FnRouteOptions,
 	GuardOptions,
+	GuardResolvers,
 	MaybePromise,
-	ProcedureKey,
 	ProcedureOption
 } from '../types.js'
 import { decodeMessage, encodePayload } from './codec.js'
-import { LIVE_GAP, positiveInteger, safely, waitFor } from './lifecycle.js'
+import {
+	createZodParser,
+	LIVE_GAP,
+	positiveInteger,
+	safely,
+	waitFor
+} from './lifecycle.js'
 import type {
 	BacklogOptions,
 	PubSubMessage,
@@ -80,9 +84,8 @@ export type AuthFn<TInput, TContext> =
 	  }) => MaybePromise<boolean>)
 	| true
 
-export type PublisherConfig = {
-	/** Required name for tracing (e.g. 'chat.messages'). */
-	name: string
+/** Shared publish, backlog and mirror options for `createPubSub`, `createPublisher` and `fnLive`. */
+export type PublishBacklogConfig = {
 	/**
 	 * Store recent events in a backlog list; new subscribers receive it before
 	 * live events. Default: false
@@ -104,6 +107,11 @@ export type PublisherConfig = {
 	 * retry. Default: `createFn({ pubsub: { safePublish } })`, else false.
 	 */
 	safePublish?: boolean
+}
+
+export type PublisherConfig = PublishBacklogConfig & {
+	/** Required name for tracing (e.g. 'chat.messages'). */
+	name: string
 }
 
 /** Per-definition overrides of the factory queue bounds. */
@@ -130,13 +138,13 @@ export type PubSubOptions<
 	TDef extends FnDefinition,
 	TInputSchema extends ObjectSchema,
 	TEventSchema extends ZodType,
-	TKey extends ProcedureKey<TDef>
+	TKey extends keyof TDef['procedures'] & string
 > = PublisherConfig &
 	ChannelQueueOptions & {
 		channel: ChannelDefinition<
 			z.output<TInputSchema>,
 			z.output<TEventSchema>,
-			FnContext<TDef, TKey>
+			TDef['procedures'][TKey]['current']
 		>
 		/** What the subscriber provides. */
 		inputSchema: TInputSchema
@@ -147,7 +155,7 @@ export type PubSubOptions<
 		 * Who may subscribe. Required: `true` says on purpose that anyone who
 		 * passes the procedure builder may.
 		 */
-		authFn: AuthFn<z.output<TInputSchema>, FnContext<TDef, TKey>>
+		authFn: AuthFn<z.output<TInputSchema>, TDef['procedures'][TKey]['current']>
 		/**
 		 * When a slow subscriber's queue overflows (drop-oldest), enqueue this
 		 * marker INSTEAD of the new event so the subscriber resyncs from its
@@ -167,9 +175,9 @@ export type PubSub<
 	TDef extends FnDefinition,
 	TInputSchema extends ObjectSchema,
 	TEventSchema extends ZodType,
-	TKey extends ProcedureKey<TDef>
+	TKey extends keyof TDef['procedures'] & string
 > = {
-	subscribe: DecoratedProcedure<
+	subscribe: BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		TInputSchema,
@@ -177,15 +185,16 @@ export type PubSub<
 			AsyncGenerator<z.output<TEventSchema>, void, unknown>,
 			AsyncGenerator<z.output<TEventSchema>, void, unknown>
 		>,
-		TDef['procedures'][TKey]['errors']
-	> &
-		FnBrand<TDef['meta'], TKey>
+		TDef['procedures'][TKey]['errors'],
+		TDef['meta'],
+		TKey
+	>
 	publish: (data: z.input<TEventSchema>) => Promise<void>
 	/** Publish a batch in one atomic round-trip; items may target different channels. */
 	publishMany: (items: readonly z.input<TEventSchema>[]) => Promise<void>
 	getSubscriptionChannelName: (params: {
 		input: z.output<TInputSchema>
-		context: FnContext<TDef, TKey>
+		context: TDef['procedures'][TKey]['current']
 	}) => string
 	getPublishChannelName: (event: z.output<TEventSchema>) => string
 	/**
@@ -194,7 +203,7 @@ export type PubSub<
 	 */
 	listen: (
 		input: z.output<TInputSchema>,
-		options?: ListenOptions<FnContext<TDef, TKey>>
+		options?: ListenOptions<TDef['procedures'][TKey]['current']>
 	) => Promise<AsyncGenerator<z.output<TEventSchema>, void, unknown>>
 	/** The parsed backlog of the channel an event goes to, oldest first. */
 	readBacklog: (
@@ -211,15 +220,17 @@ export type ListenOptions<TContext = unknown> = {
 export type CreatePubSub<TDef extends FnDefinition> = <
 	TInputSchema extends ObjectSchema,
 	TEventSchema extends ZodType,
-	TKey extends ProcedureKey<TDef> = TDef['default']
+	TKey extends keyof TDef['procedures'] & string = TDef['default']
 >(
 	options: PubSubOptions<TDef, TInputSchema, TEventSchema, NoInfer<TKey>> &
-		GuardOptions<TDef['guards']> &
-		Pick<
-			FnRouteOptions<TDef, TKey, z.output<TInputSchema>>,
-			'meta' | 'guardResolvers'
-		> &
-		/** Which `procedures` builder the subscribe route uses. */ ProcedureOption<
+		GuardOptions<TDef['guards']> & {
+			meta?: TDef['meta']
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				z.output<TInputSchema>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
+		} & /** Which `procedures` builder the subscribe route uses. */ ProcedureOption<
 			TDef,
 			TKey
 		>
@@ -326,6 +337,7 @@ export function createBoundedEventQueue<T>(opts: {
 	onDepth?: (depth: number) => void
 }) {
 	const capacity = positiveInteger(opts.maxSize, 'maxSize')
+	const { createOverflowMarker, onDrop, onDepth } = opts
 	// Start small and grow lazily up to `capacity` so idle subscribers do not
 	// allocate full `maxSize` backing arrays; all operations stay O(1) amortized.
 	let bufCap = Math.min(capacity, 16)
@@ -335,6 +347,15 @@ export function createBoundedEventQueue<T>(opts: {
 	// The queued marker while an overflow episode is open. Created once per
 	// episode, so identity is the exact "is this the pending marker?" test.
 	let pendingOverflowMarker: T | null = null
+
+	const reportDepth = (depth: number) => {
+		if (!onDepth) return
+		try {
+			onDepth(depth)
+		} catch {
+			/* Observability must not disrupt delivery. */
+		}
+	}
 
 	const pushBack = (value: T) => {
 		if (size === bufCap && bufCap < capacity) {
@@ -356,66 +377,79 @@ export function createBoundedEventQueue<T>(opts: {
 			return size
 		},
 		enqueue(data: T): void {
+			if (size < capacity) {
+				pushBack(data)
+				if (onDepth) reportDepth(size)
+				return
+			}
 			try {
-				if (size >= capacity) {
-					if (pendingOverflowMarker !== null) {
-						// Episode already signalled: drop the oldest non-marker message
-						// in O(1) and enqueue WITHOUT a second marker.
-						if (items[head] === pendingOverflowMarker) {
-							if (size <= 1) {
-								// Degenerate maxSize === 1: the queue is just the pending marker,
-								// so the new event is the drop - the marker's resync covers it.
-								safely(opts.onDrop)
-								return
-							}
-							const nextHead = (head + 1) % bufCap
-							items[nextHead] = pendingOverflowMarker
-							items[head] = undefined
-							head = nextHead
-							size--
-							safely(opts.onDrop)
-							pushBack(data)
+				if (pendingOverflowMarker !== null) {
+					// Episode already signalled: drop the oldest non-marker message
+					// in O(1) and enqueue WITHOUT a second marker.
+					if (items[head] === pendingOverflowMarker) {
+						if (size <= 1) {
+							// Degenerate maxSize === 1: the queue is just the pending marker,
+							// so the new event is the drop - the marker's resync covers it.
+							safely(onDrop)
 							return
 						}
+						const nextHead = (head + 1) % bufCap
+						items[nextHead] = pendingOverflowMarker
 						items[head] = undefined
-						head = (head + 1) % bufCap
+						head = nextHead
 						size--
-						safely(opts.onDrop)
+						safely(onDrop)
 						pushBack(data)
 						return
 					}
 					items[head] = undefined
 					head = (head + 1) % bufCap
 					size--
-					safely(opts.onDrop)
-					const marker = opts.createOverflowMarker?.() ?? null
-					if (marker !== null) {
-						pendingOverflowMarker = marker
-						pushBack(marker)
-						return
-					}
+					safely(onDrop)
+					pushBack(data)
+					return
+				}
+				items[head] = undefined
+				head = (head + 1) % bufCap
+				size--
+				safely(onDrop)
+				const marker = createOverflowMarker?.() ?? null
+				if (marker !== null) {
+					pendingOverflowMarker = marker
+					pushBack(marker)
+					return
 				}
 				pushBack(data)
 			} finally {
-				safely(() => opts.onDepth?.(size))
+				if (onDepth) reportDepth(size)
 			}
 		},
 		dequeue(): T | undefined {
 			if (size === 0) {
-				safely(() => opts.onDepth?.(0))
+				if (onDepth) reportDepth(0)
 				return undefined
 			}
 			const next = items[head] as T
 			items[head] = undefined
 			head = (head + 1) % bufCap
 			size--
-			safely(() => opts.onDepth?.(size))
+			if (onDepth) reportDepth(size)
 			if (next === pendingOverflowMarker) {
 				pendingOverflowMarker = null
 			}
 			return next
 		}
 	}
+}
+
+const OVERFLOW_MARKER = Symbol('orpc-fn.overflowMarker')
+const DELIVERY_CLOSED = Symbol('orpc-fn.deliveryClosed')
+type MarkedOverflow<T> = { readonly [OVERFLOW_MARKER]: true; readonly data: T }
+
+function asMarkedOverflow<T>(value: unknown): MarkedOverflow<T> | null {
+	return typeof value === 'object' && value !== null && OVERFLOW_MARKER in value
+		? (value as MarkedOverflow<T>)
+		: null
 }
 
 /**
@@ -432,57 +466,76 @@ export function createSubscriberDelivery<T>(options: {
 	onFilterError: (error: unknown) => void
 	onDrop: () => void
 	onDepth?: (depth: number) => void
+	onClose?: () => void
 }) {
-	type Item = { data: T; marker: boolean }
-	const queue = createBoundedEventQueue<Item>({
+	type Slot = T | MarkedOverflow<T>
+	const { accept, overflowMarker, onFilterError, onDrop, onDepth, onClose } =
+		options
+	const queue = createBoundedEventQueue<Slot>({
 		maxSize: options.maxSize,
-		createOverflowMarker: () => {
-			const marker = options.overflowMarker?.() ?? null
-			return marker === null ? null : { data: marker, marker: true }
-		},
-		onDrop: options.onDrop,
-		...(options.onDepth ? { onDepth: options.onDepth } : {})
+		...(overflowMarker
+			? {
+					createOverflowMarker: () => {
+						const marker = overflowMarker()
+						return marker === null
+							? null
+							: { [OVERFLOW_MARKER]: true, data: marker }
+					}
+				}
+			: {}),
+		onDrop,
+		...(onDepth ? { onDepth } : {})
 	})
 	let closed = false
 	let failure: unknown
-	let waiting: ((item: Item | undefined) => void) | null = null
+	let waiting: ((slot: Slot | typeof DELIVERY_CLOSED) => void) | null = null
 
 	async function* events(): AsyncGenerator<T, void, unknown> {
-		while (!closed) {
-			let item = queue.dequeue()
-			if (!item) {
-				item = await new Promise<Item | undefined>((resolve) => {
-					waiting = resolve
-				})
-				if (!item || closed) break
-			}
-			if (!item.marker && options.accept) {
-				try {
-					if (!(await options.accept(item.data))) continue
-				} catch (error) {
-					safely(() => options.onFilterError(error))
-					continue
+		try {
+			while (!closed) {
+				let slot: Slot | typeof DELIVERY_CLOSED
+				if (queue.length > 0) {
+					slot = queue.dequeue() as Slot
+				} else {
+					slot = await new Promise<Slot | typeof DELIVERY_CLOSED>((resolve) => {
+						waiting = resolve
+					})
+					if (closed || slot === DELIVERY_CLOSED) break
 				}
-				if (closed) break
+				const marked = asMarkedOverflow<T>(slot)
+				const data = marked ? marked.data : (slot as T)
+				if (!marked && accept) {
+					try {
+						const raw = accept(data)
+						const accepted = isPromiseLike(raw) ? await raw : raw
+						if (!accepted) continue
+					} catch (error) {
+						safely(() => onFilterError(error))
+						continue
+					}
+					if (closed) break
+				}
+				yield data
 			}
-			yield item.data
+			if (failure !== undefined) throw failure
+		} finally {
+			onClose?.()
 		}
-		if (failure !== undefined) throw failure
 	}
 
 	return {
 		push(data: T, marker = false) {
 			if (closed) return
-			const item = { data, marker }
+			const slot: Slot = marker ? { [OVERFLOW_MARKER]: true, data } : data
 			if (waiting) {
 				// Deliver directly to a parked reader so a synchronous burst never
 				// displaces an item the consumer is already waiting for.
 				const resolve = waiting
 				waiting = null
-				resolve(item)
+				resolve(slot)
 				return
 			}
-			queue.enqueue(item)
+			queue.enqueue(slot)
 		},
 		events: events(),
 		/** Stop delivering; a parked read ends at once. */
@@ -490,11 +543,11 @@ export function createSubscriberDelivery<T>(options: {
 			if (closed) return
 			failure = error
 			closed = true
-			safely(() => options.onDepth?.(0))
+			if (onDepth) safely(() => onDepth(0))
 			if (waiting) {
 				const resolve = waiting
 				waiting = null
-				resolve(undefined)
+				resolve(DELIVERY_CLOSED)
 			}
 		}
 	}
@@ -528,10 +581,16 @@ type LocalSubscriber = {
 	fail: (error: unknown) => void
 }
 
+type ParsedBacklogEntry = { id: string | undefined; parsed: unknown }
+
 type Hub = {
 	subscribers: Set<LocalSubscriber>
 	/** Resolves after a successful broker subscription (or closure). */
 	ready: Promise<void>
+	/** Coalesces concurrent backlog reads started in the same reconnect burst. */
+	readBacklog: () => Promise<string[]>
+	/** Parsed valid backlog entries shared across replaying subscribers on this hub. */
+	parsedBacklog: Map<string, ParsedBacklogEntry>
 	close: () => void
 }
 
@@ -618,8 +677,16 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		options.pubsub?.maxStreamAgeMs === undefined
 			? undefined
 			: positiveInteger(options.pubsub.maxStreamAgeMs, 'maxStreamAgeMs')
-	const metric = (event: PubSubMetric) =>
-		safely(() => options.pubsub?.onMetric?.(event))
+	const onMetric = options.pubsub?.onMetric
+	const onDropGlobal = options.pubsub?.onDrop
+	const metric = (event: PubSubMetric) => {
+		if (!onMetric) return
+		try {
+			onMetric(event)
+		} catch {
+			/* Observability must not disrupt delivery. */
+		}
+	}
 	const namespace = options.pubsub?.namespace
 	const qualify = (name: string) => (namespace ? `${namespace}:${name}` : name)
 	const assertOpen = () => {
@@ -683,10 +750,13 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			? { size: config.backlogSize ?? 50, ttlSeconds: config.backlogTtl ?? 30 }
 			: undefined
 
+		const parseEvent = createZodParser(eventSchema)
 		const toMessages = async (items: readonly unknown[]) => {
 			const messages: PubSubMessage[] = []
-			for (const item of items) {
-				const data = (await eventSchema.parseAsync(item)) as Input
+			for (let i = 0; i < items.length; i++) {
+				const item = items[i]
+				const raw = parseEvent(item)
+				const data = (isPromiseLike(raw) ? await raw : raw) as Input
 				const channel = getChannelName(data)
 				const payload = encodePayload(item)
 				messages.push({ channel, payload })
@@ -755,11 +825,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 	 * subscription and its resubscribe backoff.
 	 */
 	function createChannelHubs(config: {
-		eventSchema: ZodType
+		parseEvent: (value: unknown) => unknown | Promise<unknown>
 		name: string
 		maxIngress: number
 	}) {
-		const { eventSchema } = config
+		const { parseEvent } = config
 		const hubs = new Map<string, Hub>()
 
 		const createHub = (channel: string): Hub => {
@@ -779,18 +849,32 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			}
 			markPending()
 
+			const notifyGap = () => {
+				for (const sub of [...subscribers]) {
+					try {
+						sub.gap()
+					} catch (error) {
+						safely(() => sub.fail(error))
+					}
+				}
+			}
+
 			let parsing = false
 			const ingress = createBoundedEventQueue<string>({
 				maxSize: config.maxIngress,
-				onDepth: (depth) =>
-					metric({
-						type: 'queue',
-						stage: 'ingress',
-						depth,
-						limit: config.maxIngress,
-						name: config.name,
-						channel
-					}),
+				...(onMetric
+					? {
+							onDepth: (depth: number) =>
+								metric({
+									type: 'queue',
+									stage: 'ingress',
+									depth,
+									limit: config.maxIngress,
+									name: config.name,
+									channel
+								})
+						}
+					: {}),
 				onDrop: () => {
 					metric({
 						type: 'drop',
@@ -799,30 +883,27 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						name: config.name,
 						channel
 					})
-					safely(() =>
-						options.pubsub?.onDrop?.(1, { name: config.name, channel })
-					)
-					for (const sub of [...subscribers]) {
-						try {
-							sub.gap()
-						} catch (error) {
-							safely(() => sub.fail(error))
-						}
-					}
+					if (onDropGlobal)
+						safely(() => onDropGlobal(1, { name: config.name, channel }))
+					notifyGap()
 				}
 			})
 			const parsePending = async () => {
 				if (parsing) return
 				parsing = true
 				try {
+					let syncCount = 0
 					while (!closed) {
 						const raw = ingress.dequeue()
 						if (raw === undefined) break
 						try {
 							const message = decodeMessage(raw)
-							const parsed = await eventSchema.parseAsync(message.value)
+							const maybeParsed = parseEvent(message.value)
+							const parsed = isPromiseLike(maybeParsed)
+								? await maybeParsed
+								: maybeParsed
 							if (closed) break
-							for (const sub of subscribers)
+							for (const sub of subscribers) {
 								if (sub.isActive()) {
 									try {
 										sub.push(parsed, message.id)
@@ -830,6 +911,12 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 										safely(() => sub.fail(error))
 									}
 								}
+							}
+							// Yield occasionally during large synchronous bursts so I/O stays responsive.
+							if (!isPromiseLike(maybeParsed) && ++syncCount >= 64) {
+								syncCount = 0
+								await Promise.resolve()
+							}
 						} catch (error) {
 							metric({
 								type: 'parseError',
@@ -893,13 +980,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							onReconnect: () => {
 								if (closed) return
 								metric({ type: 'reconnect', name: config.name, channel })
-								for (const sub of [...subscribers]) {
-									try {
-										sub.gap()
-									} catch (error) {
-										safely(() => sub.fail(error))
-									}
-								}
+								notifyGap()
 							}
 						}
 					)
@@ -908,13 +989,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					connected = true
 					if (connectedOnce) {
 						metric({ type: 'reconnect', name: config.name, channel })
-						for (const sub of [...subscribers]) {
-							try {
-								sub.gap()
-							} catch (error) {
-								safely(() => sub.fail(error))
-							}
-						}
+						notifyGap()
 					}
 					connectedOnce = true
 					markReady()
@@ -929,6 +1004,22 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				}
 			}
 
+			let pendingBacklog: Promise<string[]> | null = null
+			const parsedBacklog = new Map<string, ParsedBacklogEntry>()
+			const readBacklog = (): Promise<string[]> => {
+				if (!pendingBacklog) {
+					// Defer by one microtask so concurrent reconnects already subscribed
+					// on this hub share a single broker read with zero missed events.
+					pendingBacklog = new Promise<string[]>((resolve, reject) => {
+						queueMicrotask(() => {
+							pendingBacklog = null
+							requireTransport().readBacklog(channel).then(resolve, reject)
+						})
+					})
+				}
+				return pendingBacklog
+			}
+
 			void connect()
 
 			return {
@@ -936,8 +1027,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				get ready() {
 					return ready
 				},
+				readBacklog,
+				parsedBacklog,
 				close: () => {
 					closed = true
+					parsedBacklog.clear()
 					metric({
 						type: 'queue',
 						stage: 'ingress',
@@ -968,6 +1062,8 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			const current = hub
 			return {
 				ready: current.ready,
+				readBacklog: current.readBacklog,
+				parsedBacklog: current.parsedBacklog,
 				remove: () => {
 					current.subscribers.delete(subscriber)
 					if (current.subscribers.size === 0 && hubs.get(channel) === current) {
@@ -1007,8 +1103,9 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			channelOptions.maxReplaySize ?? defaultMaxReplay,
 			'maxReplaySize'
 		)
+		const parseEvent = createZodParser(eventSchema)
 		const addLocalSubscriber = createChannelHubs({
-			eventSchema,
+			parseEvent,
 			name,
 			maxIngress
 		})
@@ -1023,7 +1120,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			assertOpen()
 			signal?.throwIfAborted()
 			const initializing = new AbortController()
-			const transport = requireTransport()
+			requireTransport()
 			const channelName = getChannelName(input, context)
 			const startTime = performance.now()
 			const span = tracing.startSpan(`${name}:subscribe`, 'SERVER', {
@@ -1044,19 +1141,20 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			}
 
 			try {
-				if (
-					!server &&
-					authFn !== undefined &&
-					authFn !== true &&
-					!(await waitFor(
-						Promise.resolve(authFn({ input, context, ctx: context })),
-						initializationTimeout,
-						initializing.signal
-					))
-				) {
-					throw new ORPCError('FORBIDDEN', {
-						message: 'You do not have access to this subscription'
-					})
+				if (!server && authFn !== undefined && authFn !== true) {
+					const rawAuth = authFn({ input, context, ctx: context })
+					const allowed = isPromiseLike(rawAuth)
+						? await waitFor(
+								Promise.resolve(rawAuth),
+								initializationTimeout,
+								initializing.signal
+							)
+						: rawAuth
+					if (!allowed) {
+						throw new ORPCError('FORBIDDEN', {
+							message: 'You do not have access to this subscription'
+						})
+					}
 				}
 			} catch (error) {
 				finishInitialization()
@@ -1068,17 +1166,24 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 
 			let messageCount = 0
 			let droppedCount = 0
+			let closed = false
+			let ageTimer: ReturnType<typeof setTimeout> | undefined
+			let closeRef = (..._error: [] | [unknown]) => {}
 			const delivery = createSubscriberDelivery<unknown>({
 				maxSize: maxQueue,
-				onDepth: (depth) =>
-					metric({
-						type: 'queue',
-						stage: 'delivery',
-						depth,
-						limit: maxQueue,
-						name,
-						channel: channelName
-					}),
+				...(onMetric
+					? {
+							onDepth: (depth: number) =>
+								metric({
+									type: 'queue',
+									stage: 'delivery',
+									depth,
+									limit: maxQueue,
+									name,
+									channel: channelName
+								})
+						}
+					: {}),
 				accept:
 					filterFn &&
 					((data) => (data === LIVE_GAP ? true : filterFn({ input, data }))),
@@ -1098,18 +1203,18 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						name,
 						channel: channelName
 					})
-					safely(() =>
-						options.pubsub?.onDrop?.(1, { name, channel: channelName })
-					)
+					if (onDropGlobal)
+						safely(() => onDropGlobal(1, { name, channel: channelName }))
 					if (!recoverGaps && !overflowMarker)
 						queueMicrotask(() =>
-							close(
+							closeRef(
 								new ORPCError('SERVICE_UNAVAILABLE', {
 									message: 'Subscription queue overflow; reconnect and resync'
 								})
 							)
 						)
-				}
+				},
+				onClose: () => closeRef()
 			})
 
 			let replaying: Array<{ data: unknown; id: string | undefined }> | null =
@@ -1143,19 +1248,20 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							name,
 							channel: channelName
 						})
-						safely(() =>
-							options.pubsub?.onDrop?.(1, { name, channel: channelName })
-						)
+						if (onDropGlobal)
+							safely(() => onDropGlobal(1, { name, channel: channelName }))
 					}
 					replaying.push({ data, id })
-					metric({
-						type: 'queue',
-						stage: 'replay',
-						depth: replaying.length - replayHead,
-						limit: maxReplay,
-						name,
-						channel: channelName
-					})
+					if (onMetric) {
+						metric({
+							type: 'queue',
+							stage: 'replay',
+							depth: replaying.length - replayHead,
+							limit: maxReplay,
+							name,
+							channel: channelName
+						})
+					}
 				} else if (!dedupe(id)) delivery.push(data)
 			}
 			const gap = () => {
@@ -1178,8 +1284,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			// The one way a subscription ends, whatever ends it: abort, drain, the
 			// stream finishing, or `close()`. Releases everything at once, even
 			// while the stream is parked or not yet read.
-			let closed = false
-			let ageTimer: ReturnType<typeof setTimeout> | undefined
 			const close = (...error: [] | [unknown]) => {
 				if (closed) return
 				closed = true
@@ -1201,6 +1305,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					durationMs: Math.round(durationMs)
 				})
 			}
+			closeRef = close
 			const stop = () => close()
 			const local = addLocalSubscriber(channelName, {
 				isActive: () => !closed,
@@ -1221,13 +1326,24 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				if (replaying && !closed) {
 					try {
 						const items = await waitFor(
-							transport.readBacklog(channelName),
+							local.readBacklog(),
 							initializationTimeout,
 							initializing.signal
 						)
 						span?.setAttribute('pubsub.backlog_count', items.length)
-						for (const raw of items.slice(-maxReplay)) {
+						const startIdx = Math.max(0, items.length - maxReplay)
+						const cache = local.parsedBacklog
+						const maxCacheSize = maxReplay * 2
+						for (let i = startIdx; i < items.length; i++) {
 							if (closed || initializing.signal.aborted) break
+							const raw = items[i]!
+							const cached = cache.get(raw)
+							if (cached !== undefined) {
+								if (dedupe(cached.id)) continue
+								messageCount++
+								delivery.push(cached.parsed)
+								continue
+							}
 							let message: { id: string | undefined; value: unknown }
 							try {
 								message = decodeMessage(raw)
@@ -1244,11 +1360,14 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							if (dedupe(message.id)) continue
 							let parsed: unknown
 							try {
-								parsed = await waitFor(
-									eventSchema.parseAsync(message.value),
-									initializationTimeout,
-									initializing.signal
-								)
+								const maybeParsed = parseEvent(message.value)
+								parsed = isPromiseLike(maybeParsed)
+									? await waitFor(
+											Promise.resolve(maybeParsed),
+											initializationTimeout,
+											initializing.signal
+										)
+									: maybeParsed
 							} catch (error) {
 								if (
 									closed ||
@@ -1269,6 +1388,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 								/* Malformed backlog entries are skipped. */
 								continue
 							}
+							if (cache.size >= maxCacheSize) {
+								const oldest = cache.keys().next().value
+								if (oldest !== undefined) cache.delete(oldest)
+							}
+							cache.set(raw, { id: message.id, parsed })
 							messageCount++
 							delivery.push(parsed)
 						}
@@ -1310,21 +1434,12 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				finishInitialization()
 			}
 
-			async function* events() {
-				try {
-					yield* delivery.events
-				} finally {
-					close()
-				}
-			}
-
-			// Wrap with `onStreamEnd` so `.return()` before the first `.next()`
-			// (e.g. from `bus.listen()`) still releases the subscription and span.
-			const stream = onStreamEnd(events(), () => close()) as AsyncGenerator<
-				unknown,
-				void,
-				unknown
-			>
+			// Wrap `delivery.events` directly with `onStreamEnd` so `.return()` before
+			// the first `.next()` (e.g. from `bus.listen()`) releases the subscription
+			// without adding an extra `yield*` generator hop per event.
+			const stream = onStreamEnd(delivery.events, () =>
+				close()
+			) as AsyncGenerator<unknown, void, unknown>
 			return { events: stream, close: () => close(), isClosed: () => closed }
 		}
 
@@ -1338,7 +1453,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			const events: unknown[] = []
 			for (const raw of await requireTransport().readBacklog(channelName)) {
 				try {
-					events.push(await eventSchema.parseAsync(decodeMessage(raw).value))
+					const maybeParsed = parseEvent(decodeMessage(raw).value)
+					events.push(
+						isPromiseLike(maybeParsed) ? await maybeParsed : maybeParsed
+					)
 				} catch (error) {
 					metric({
 						type: 'parseError',

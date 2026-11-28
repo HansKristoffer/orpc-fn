@@ -8,13 +8,11 @@ import type {
 	Schema
 } from '@orpc/contract'
 import type {
-	AnyProcedure,
 	Context,
 	DecoratedProcedure,
 	MergedContext,
 	Procedure
 } from '@orpc/server'
-import type { FnBrand } from './meta.js'
 import type { NativeErrors, OpenAPIRoute } from './compatibility.js'
 import type { BoundCall } from './bound-call.js'
 import type { FnLogger } from './logger.js'
@@ -115,27 +113,6 @@ export const RESERVED_OPTION_KEYS = [
 
 export type ReservedOptionKey = (typeof RESERVED_OPTION_KEYS)[number]
 
-/** @internal Builds one route from a selected native procedure builder. */
-export type BuildProcedure = (options: {
-	name: string
-	procedure: string | undefined
-	route: Record<string, unknown>
-	meta: Record<string, unknown>
-	guards?: Record<string, unknown>
-	dynamicGuards?: readonly string[]
-	input?: AnySchema | undefined
-	output?: AnySchema | undefined
-	stream?: boolean
-	errors?: ErrorMap
-	handler: (options: {
-		input: unknown
-		context: Record<string | symbol, unknown>
-		signal?: AbortSignal
-		lastEventId?: string
-		errors: ORPCErrorConstructorMap<ErrorMap>
-	}) => unknown
-}) => AnyProcedure
-
 /** Turns every key of `T` found in `K` into a readable type error. */
 export type RejectKeys<T, K extends PropertyKey, TMessage extends string> = {
 	[P in Extract<keyof T, K>]: TMessage
@@ -218,11 +195,13 @@ export type ProcedureSpecOf<TBuilder> =
 /** Fast-path empty route-local error maps to avoid redundant `MergedErrorMap` instantiations. */
 export type ResolvedErrorMap<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TErrors extends ErrorMap
-> = [keyof TErrors] extends [never]
+> = [TErrors] extends [never]
 	? TDef['procedures'][TKey]['errors']
-	: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>
+	: [keyof TErrors] extends [never]
+		? TDef['procedures'][TKey]['errors']
+		: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>
 
 /**
  * Everything `createFn` inferred from its options. Route types read from it;
@@ -286,6 +265,14 @@ export type GuardOptions<TGuards> = {
 		: never
 }
 
+export type GuardResolvers<TGuards, TInput, TContext> = {
+	[K in keyof TGuards]?: (params: {
+		input: TInput
+		context: TContext
+		signal: AbortSignal | undefined
+	}) => MaybePromise<GuardOptions<TGuards>[K]>
+}
+
 /** Match object spread: scoped extras replace shared keys, preserving unions. */
 type MergeExtras<TShared, TScoped> = TShared extends unknown
 	? TScoped extends unknown
@@ -293,77 +280,115 @@ type MergeExtras<TShared, TScoped> = TShared extends unknown
 		: never
 	: never
 
-/** Cached per `(TDef, TKey, TErrors)` so distinct route inputs do not bust the type alias cache. */
-type HandlerBaseParams<
-	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>,
-	TErrors extends ErrorMap = Record<never, never>
-> = DistributiveOmit<
-	MergeExtras<
-		TDef['extras'],
-		TDef extends { extrasByProcedure: infer E }
-			? TKey extends keyof E
-				? E[TKey]
-				: object
-			: object
-	>,
-	HandlerParamKey
-> & {
-	context: FnContext<TDef, TKey>
-	/** Calls another procedure with this context and signal, in a child span. */
-	call: BoundCall<FnContext<TDef, TKey>>
-	/** Cancellation is inherited by nested calls; pass to interruptible I/O. */
-	signal: AbortSignal | undefined
-	/** Active OpenTelemetry span, undefined when `createFn({ otel })` is not set. */
-	span: TDef['span'] | undefined
-	logger: TDef['logger']
-	lastEventId: string | undefined
-	errors: ORPCErrorConstructorMap<ResolvedErrorMap<TDef, TKey, TErrors>>
+/** Collapses an intersection into a single flat object type while preserving unions. */
+type FlatObject<T> = T extends unknown ? { [K in keyof T]: T[K] } : never
+
+/**
+ * A `DecoratedProcedure` carrying the type-only `'~orpc-fn'` brand as a single
+ * interface instead of an intersection, so `RouterClient` does not unwrap an
+ * intersection on every procedure.
+ */
+export interface BrandedProcedure<
+	TInitialContext extends Context,
+	TInjectedContext extends Context,
+	TInputSchema extends AnySchema,
+	TOutputSchema extends AnySchema,
+	TErrorMap extends ErrorMap,
+	TMeta extends object,
+	TKey extends string
+> extends DecoratedProcedure<
+		TInitialContext,
+		TInjectedContext,
+		TInputSchema,
+		TOutputSchema,
+		TErrorMap
+	> {
+	readonly '~orpc-fn'?: { meta: TMeta; procedure: TKey }
 }
+
+/** Cached per `(TDef, TKey, TErrors)` so distinct route inputs do not bust the type alias cache. */
+export type HandlerBaseParams<
+	TDef extends FnDefinition,
+	TKey extends keyof TDef['procedures'] & string,
+	TErrors extends ErrorMap = never
+> = FlatObject<
+	DistributiveOmit<
+		MergeExtras<
+			TDef['extras'],
+			TDef extends { extrasByProcedure: infer E }
+				? TKey extends keyof E
+					? E[TKey]
+					: object
+				: object
+		>,
+		HandlerParamKey
+	> & {
+		context: TDef['procedures'][TKey]['current']
+		/** Calls another procedure with this context and signal, in a child span. */
+		call: BoundCall<TDef['procedures'][TKey]['current']>
+		/** Cancellation is inherited by nested calls; pass to interruptible I/O. */
+		signal: AbortSignal | undefined
+		/** Active OpenTelemetry span, undefined when `createFn({ otel })` is not set. */
+		span: TDef['span'] | undefined
+		logger: TDef['logger']
+		lastEventId: string | undefined
+		errors: ORPCErrorConstructorMap<
+			[TErrors] extends [never]
+				? TDef['procedures'][TKey]['errors']
+				: ResolvedErrorMap<TDef, TKey, TErrors>
+		>
+	}
+>
 
 export type HandlerParams<
 	TDef extends FnDefinition,
 	TInput,
-	TKey extends ProcedureKey<TDef>,
-	TErrors extends ErrorMap = Record<never, never>
+	TKey extends keyof TDef['procedures'] & string,
+	TErrors extends ErrorMap = never
 > = HandlerBaseParams<TDef, TKey, TErrors> & {
 	input: TInput
 }
 
 /** Route options shared by every `fn()` overload. */
-export type RouteConfig<TTag extends string = string> = Pick<
-	OpenAPIRoute,
-	Exclude<(typeof ROUTE_OPTION_KEYS)[number], 'tags'>
-> & {
+export interface RouteConfig<TTag extends string = string> {
 	/** Required. Becomes the OpenAPI operationId and the span name (e.g. 'user.create'). */
 	name: string
+	path?: OpenAPIRoute['path']
+	method?: OpenAPIRoute['method']
+	summary?: OpenAPIRoute['summary']
+	description?: OpenAPIRoute['description']
+	deprecated?: OpenAPIRoute['deprecated']
+	successStatus?: OpenAPIRoute['successStatus']
+	successDescription?: OpenAPIRoute['successDescription']
+	inputStructure?: OpenAPIRoute['inputStructure']
+	outputStructure?: OpenAPIRoute['outputStructure']
 	tags?: TTag[]
 }
 
 /** Cached per `(TDef, TKey)` independently of each route's input schema. */
-type FnRouteBase<
+export type FnRouteBase<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>
-> = RouteConfig<TDef['tag']> &
-	GuardOptions<TDef['guards']> & {
-		meta?: TDef['meta']
-		stream?: boolean
-	} & ProcedureOption<TDef, TKey>
+	TKey extends keyof TDef['procedures'] & string
+> = FlatObject<
+	RouteConfig<TDef['tag']> &
+		GuardOptions<TDef['guards']> & {
+			meta?: TDef['meta']
+			stream?: boolean
+		} & ProcedureOption<TDef, TKey>
+>
 
 export type FnRouteOptions<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TInput = unknown,
-	TErrors extends ErrorMap = Record<never, never>
+	TErrors extends ErrorMap = never
 > = FnRouteBase<TDef, TKey> & {
 	errors?: TErrors
-	guardResolvers?: {
-		[K in keyof TDef['guards']]?: (params: {
-			input: TInput
-			context: FnContext<TDef, TKey>
-			signal: AbortSignal | undefined
-		}) => MaybePromise<GuardOptions<TDef['guards']>[K]>
-	}
+	guardResolvers?: GuardResolvers<
+		TDef['guards'],
+		TInput,
+		TDef['procedures'][TKey]['current']
+	>
 }
 
 /**
@@ -372,25 +397,28 @@ export type FnRouteOptions<
  */
 export type ProcedureOption<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>
+	TKey extends keyof TDef['procedures'] & string
 > = [TDef['default']] extends [never]
 	? { procedure: TKey }
 	: { procedure?: TKey }
 
 export type FnProcedure<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TInputSchema extends Schema<unknown, unknown>,
 	TOutputSchema extends Schema<unknown, unknown>,
-	TErrors extends ErrorMap = Record<never, never>
-> = DecoratedProcedure<
+	TErrors extends ErrorMap = never
+> = BrandedProcedure<
 	TDef['procedures'][TKey]['initial'],
 	TDef['procedures'][TKey]['injected'],
 	TInputSchema,
 	TOutputSchema,
-	ResolvedErrorMap<TDef, TKey, TErrors>
-> &
-	FnBrand<TDef['meta'], TKey>
+	[TErrors] extends [never]
+		? TDef['procedures'][TKey]['errors']
+		: ResolvedErrorMap<TDef, TKey, TErrors>,
+	TDef['meta'],
+	TKey
+>
 
 type InputOf<T> = [T] extends [AnySchema] ? InferSchemaOutput<T> : unknown
 type ReturnOf<TOut, TReturn> = [TOut] extends [AnySchema]
@@ -400,111 +428,149 @@ type ReturnOf<TOut, TReturn> = [TOut] extends [AnySchema]
 /**
  * `fn()`: four overloads for input/output schema × inferred.
  *
- * Returns `DecoratedProcedure` directly instead of `FnProcedure<TDef, ...>` so
+ * Returns `BrandedProcedure` directly instead of `FnProcedure<TDef, ...>` so
  * emitted `.d.ts` files do not inline the entire `FnDefinition` (builders,
  * server `extras`/DB clients, guards, logger) into every exported route.
+ *
+ * Handler and route option bases are flattened and cached once per procedure
+ * key and intersected directly with per-route fields (`input`, `errors`,
+ * `guardResolvers`) instead of through aliases parameterized by `TInput`.
  */
 export interface Fn<TDef extends FnDefinition> {
 	// 1. With input + output schema
 	<
 		TInput extends AnySchema,
 		TOut extends AnySchema,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
-		TErrors extends ErrorMap = Record<never, never>
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input: TInput
 			output: TOut
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				InferSchemaOutput<TInput>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			// The output schema parses what the handler returns: its input type.
 			handler: (
-				params: HandlerParams<
-					TDef,
-					InferSchemaOutput<TInput>,
-					NoInfer<TKey>,
-					TErrors
-				>
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: InferSchemaOutput<TInput>
+				}
 			) => MaybePromise<InferSchemaInput<TOut>>
-		} & FnRouteOptions<TDef, TKey, InferSchemaOutput<TInput>, TErrors>
-	): DecoratedProcedure<
+		} & FnRouteBase<TDef, TKey>
+	): BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		TInput,
 		TOut,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 
 	// 2. With input, inferred output
 	<
 		TInput extends AnySchema,
 		TReturn,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
-		TErrors extends ErrorMap = Record<never, never>
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input: TInput
 			output?: undefined
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				InferSchemaOutput<TInput>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			handler: (
-				params: HandlerParams<
-					TDef,
-					InferSchemaOutput<TInput>,
-					NoInfer<TKey>,
-					TErrors
-				>
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: InferSchemaOutput<TInput>
+				}
 			) => MaybePromise<TReturn>
-		} & FnRouteOptions<TDef, TKey, InferSchemaOutput<TInput>, TErrors>
-	): DecoratedProcedure<
+		} & FnRouteBase<TDef, TKey>
+	): BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		TInput,
 		Schema<TReturn, TReturn>,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 
 	// 3. No input, with output schema
 	<
 		TOut extends AnySchema,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
-		TErrors extends ErrorMap = Record<never, never>
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input?: undefined
 			output: TOut
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				unknown,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			handler: (
-				params: HandlerParams<TDef, unknown, NoInfer<TKey>, TErrors>
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: unknown
+				}
 			) => MaybePromise<InferSchemaInput<TOut>>
-		} & FnRouteOptions<TDef, TKey, unknown, TErrors>
-	): DecoratedProcedure<
+		} & FnRouteBase<TDef, TKey>
+	): BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		Schema<unknown, unknown>,
 		TOut,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 
 	// 4. No input, inferred output
 	<
 		TReturn,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
-		TErrors extends ErrorMap = Record<never, never>
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input?: undefined
 			output?: undefined
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				unknown,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			handler: (
-				params: HandlerParams<TDef, unknown, NoInfer<TKey>, TErrors>
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: unknown
+				}
 			) => MaybePromise<TReturn>
-		} & FnRouteOptions<TDef, TKey, unknown, TErrors>
-	): DecoratedProcedure<
+		} & FnRouteBase<TDef, TKey>
+	): BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		Schema<unknown, unknown>,
 		Schema<TReturn, TReturn>,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 
 	// 5. Never matches valid code first; it only words the type errors, which
 	// TypeScript reports against the last overload.
@@ -512,25 +578,36 @@ export interface Fn<TDef extends FnDefinition> {
 		TReturn,
 		TInput extends AnySchema | undefined = undefined,
 		TOut extends AnySchema | undefined = undefined,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
-		TErrors extends ErrorMap = Record<never, never>
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input?: TInput
 			output?: TOut
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				InputOf<TInput>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			// The output schema parses what the handler returns: its input type.
 			handler: (
-				params: HandlerParams<TDef, InputOf<TInput>, NoInfer<TKey>, TErrors>
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: InputOf<TInput>
+				}
 			) => MaybePromise<ReturnOf<TOut, TReturn>>
-		} & FnRouteOptions<TDef, TKey, InputOf<TInput>, TErrors>
-	): DecoratedProcedure<
+		} & FnRouteBase<TDef, TKey>
+	): BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		[TInput] extends [AnySchema] ? TInput : Schema<unknown, unknown>,
 		[TOut] extends [AnySchema] ? TOut : Schema<TReturn, TReturn>,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 }
 
 /** What `fn.completed` reports, and what `onCompleted` receives. */

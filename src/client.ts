@@ -8,7 +8,7 @@ import {
 import { RPCLink, type RPCLinkOptions } from '@orpc/client/fetch'
 import { BatchLinkPlugin } from '@orpc/client/plugins'
 import { formatIssue, issuesOf } from './issues.js'
-import { normalizeMeta, rpcJson } from './rpc-json.js'
+import { EMPTY_META, normalizeMeta, rpcJson } from './rpc-json.js'
 import { isStreamCall } from './stream-call.js'
 
 export { STREAM_CALL, streamCall } from './stream-call.js'
@@ -52,11 +52,54 @@ function isTanstackQuery(context: object): boolean {
 }
 
 function hasCustomContext(context: object): boolean {
-	if (Object.keys(context).length > 0) return true
-	for (const symbol of Object.getOwnPropertySymbols(context)) {
-		if (symbol !== TANSTACK_OPERATION_CONTEXT) return true
+	for (const key in context) {
+		if (Object.hasOwn(context, key)) return true
+	}
+	const symbols = Object.getOwnPropertySymbols(context)
+	for (let i = 0; i < symbols.length; i++) {
+		if (symbols[i] !== TANSTACK_OPERATION_CONTEXT) return true
 	}
 	return false
+}
+
+type PathTrieNode = {
+	leaf: boolean
+	children: Map<string, PathTrieNode> | undefined
+}
+
+/** Allocation-free matcher for router paths (replaces per-call `JSON.stringify(path)`). */
+function createPathMatcher(
+	paths: readonly (readonly string[])[] | undefined
+): ((path: readonly string[]) => boolean) | undefined {
+	if (!paths || paths.length === 0) return undefined
+	const root: PathTrieNode = { leaf: false, children: undefined }
+	for (let i = 0; i < paths.length; i++) {
+		const path = paths[i]!
+		let node = root
+		for (let j = 0; j < path.length; j++) {
+			const segment = path[j]!
+			let children = node.children
+			if (!children) {
+				children = new Map()
+				node.children = children
+			}
+			let next = children.get(segment)
+			if (!next) {
+				next = { leaf: false, children: undefined }
+				children.set(segment, next)
+			}
+			node = next
+		}
+		node.leaf = true
+	}
+	return (path) => {
+		let node: PathTrieNode | undefined = root
+		for (let i = 0; i < path.length; i++) {
+			node = node.children?.get(path[i]!)
+			if (!node) return false
+		}
+		return node.leaf
+	}
 }
 
 type BatchOptions<T extends ClientContext> = ConstructorParameters<
@@ -164,7 +207,7 @@ export function createRpcLink<T extends ClientContext = ClientContext>(
 			? {}
 			: { url: typeof url === 'string' ? pathUrl(url) : url })
 	}
-	const streams = new Set(streamPaths?.map((path) => JSON.stringify(path)))
+	const isManifestStream = createPathMatcher(streamPaths)
 	if (batch === false) return new RPCLink<T>({ ...rest, plugins })
 	const {
 		maxSize = 25,
@@ -199,7 +242,7 @@ export function createRpcLink<T extends ClientContext = ClientContext>(
 					!(
 						isStreamCall(context) ||
 						isTanstackStream(context) ||
-						(streams.size > 0 && streams.has(JSON.stringify(path))) ||
+						Boolean(isManifestStream?.(path)) ||
 						exclude(path) ||
 						(only === 'queries' && !isTanstackQuery(context)) ||
 						(groups === undefined && hasCustomContext(context))
@@ -315,10 +358,11 @@ export function formatClientError(error: unknown, fallback: string): string {
 export const queryCacheSerializer = {
 	serialize(value: unknown): string {
 		const { json, meta } = rpcJson.serializeJson(value)
-		return JSON.stringify({ json, meta: meta ?? [] })
+		return JSON.stringify({ json, meta: meta ?? EMPTY_META })
 	},
 	deserialize<T>(text: string): T {
 		const { json, meta } = JSON.parse(text) as { json: unknown; meta: unknown }
+		if (!Array.isArray(meta) || meta.length === 0) return json as T
 		return rpcJson.deserializeJson({ json, meta: normalizeMeta(meta) }) as T
 	}
 }

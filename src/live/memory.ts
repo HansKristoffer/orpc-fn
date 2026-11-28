@@ -31,30 +31,56 @@ export function memoryTransport(
 		)
 	const listeners = new Map<string, Set<(payload: string) => void>>()
 	const backlogs = new Map<string, { items: string[]; expiresAt: number }>()
-	const log: { channel: string; payload: string }[] = []
+	let totalListeners = 0
+	// Ring buffer for the published event log so sustained dev/test traffic stays O(1).
+	let logCap = Math.min(maxLogSize, 64)
+	let logBuf: Array<{ channel: string; payload: string } | undefined> =
+		logCap > 0 ? new Array(logCap) : []
+	let logHead = 0
+	let logSize = 0
+
+	const recordLog = (channel: string, payload: string) => {
+		if (logSize === maxLogSize) {
+			logBuf[logHead] = { channel, payload }
+			logHead = (logHead + 1) % logCap
+			return
+		}
+		if (logSize === logCap) {
+			const nextCap = Math.min(maxLogSize, logCap * 2)
+			const next: Array<{ channel: string; payload: string } | undefined> =
+				new Array(nextCap)
+			for (let i = 0; i < logSize; i++) {
+				next[i] = logBuf[(logHead + i) % logCap]
+			}
+			logBuf = next
+			logHead = 0
+			logCap = nextCap
+		}
+		logBuf[(logHead + logSize) % logCap] = { channel, payload }
+		logSize++
+	}
 
 	return {
 		async close() {
 			listeners.clear()
 			backlogs.clear()
+			totalListeners = 0
 		},
 		async publish(messages, backlog) {
-			for (const { channel, payload } of messages) {
-				if (maxLogSize > 0) {
-					if (log.length >= maxLogSize) {
-						log.splice(0, log.length - maxLogSize + 1)
-					}
-					log.push({ channel, payload })
-				}
+			const now = backlog ? Date.now() : 0
+			for (let i = 0; i < messages.length; i++) {
+				const { channel, payload } = messages[i]!
+				if (maxLogSize > 0) recordLog(channel, payload)
 				if (backlog) {
 					const current = backlogs.get(channel)
-					const items =
-						current && current.expiresAt > Date.now() ? current.items : []
+					const items = current && current.expiresAt > now ? current.items : []
 					items.push(payload)
-					items.splice(0, Math.max(0, items.length - backlog.size))
+					if (items.length > backlog.size) {
+						items.splice(0, items.length - backlog.size)
+					}
 					backlogs.set(channel, {
 						items,
-						expiresAt: Date.now() + backlog.ttlSeconds * 1000
+						expiresAt: now + backlog.ttlSeconds * 1000
 					})
 				}
 				const set = listeners.get(channel)
@@ -70,33 +96,45 @@ export function memoryTransport(
 			return backlog && backlog.expiresAt > Date.now() ? [...backlog.items] : []
 		},
 		async subscribe(channel, listener) {
-			const set = listeners.get(channel) ?? new Set()
-			listeners.set(channel, set)
+			let set = listeners.get(channel)
+			if (!set) {
+				set = new Set()
+				listeners.set(channel, set)
+			}
 			// Wrap so the same listener can subscribe twice and unsubscribe once.
 			const entry = (payload: string) => listener(payload)
 			set.add(entry)
+			totalListeners++
+			let released = false
 			return async () => {
-				set.delete(entry)
+				if (released) return
+				released = true
+				if (set.delete(entry)) totalListeners--
 				if (set.size === 0) listeners.delete(channel)
 			}
 		},
 		listenerCount: (channel) => listeners.get(channel)?.size ?? 0,
-		published: (channel) =>
-			log
-				.filter((entry) => channel === undefined || entry.channel === channel)
-				.map((entry) => ({
-					channel: entry.channel,
-					event: decodePayload(entry.payload)
-				})),
+		published: (channel) => {
+			const out: PublishedEvent[] = []
+			for (let i = 0; i < logSize; i++) {
+				const entry = logBuf[(logHead + i) % logCap]!
+				if (channel === undefined || entry.channel === channel) {
+					out.push({
+						channel: entry.channel,
+						event: decodePayload(entry.payload)
+					})
+				}
+			}
+			return out
+		},
 		clearPublished: () => {
-			log.length = 0
+			logBuf.fill(undefined)
+			logHead = 0
+			logSize = 0
 		},
 		stats: () => ({
 			channels: listeners.size,
-			listeners: [...listeners.values()].reduce(
-				(sum, set) => sum + set.size,
-				0
-			),
+			listeners: totalListeners,
 			subscriberConnected: true
 		})
 	}

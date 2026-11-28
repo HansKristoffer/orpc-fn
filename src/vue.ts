@@ -21,7 +21,6 @@ import {
 	useQuery as useVueQuery,
 	useQueryClient
 } from '@tanstack/vue-query'
-import { rpcJson } from './rpc-json.js'
 import {
 	type App,
 	computed,
@@ -45,7 +44,8 @@ import {
 	createSubscriptionRunner,
 	type InvalidationStreamOptions,
 	type LiveConnectionStatus,
-	seedQueryFn
+	seedQueryFn,
+	serializeInputKey
 } from './realtime.js'
 
 export type { InvalidationDomain, LiveConnectionStatus } from './realtime.js'
@@ -146,12 +146,6 @@ function useUtilsGetter<TOrpc>(
 		if (!provided) throw missingOrpc()
 		return provided.utils as TOrpc
 	}
-}
-
-/** Stable key for subscription inputs, preserving Date/BigInt/Map/Set and key order. */
-function serializeInputKey(input: unknown): string {
-	const { json, meta } = rpcJson.serializeJson(input)
-	return hashKey([json, meta ?? []])
 }
 
 let documentVisible: Ref<boolean> | null = null
@@ -304,7 +298,7 @@ export function useOrpcSubscription<
 	if (autoReconnectOnInputChange) {
 		let inputChangeId = 0
 		watch(
-			() => serializeInputKey(toValue(input)),
+			() => serializeInputKey(toValue(input), hashKey),
 			async () => {
 				const changeId = ++inputChangeId
 				const wasLive = runner.isLive()
@@ -756,7 +750,7 @@ export function useLiveQuery<
 	// Scope by the subscription's own input hash: when `input` changes without
 	// `subscriptionInput` changing, the existing stream stays valid for the new
 	// query key; when `subscriptionInput` changes, stale frames drop immediately.
-	const subHash = computed(() => serializeInputKey(subInput.value))
+	const subHash = computed(() => serializeInputKey(subInput.value, hashKey))
 	const scope = createStreamScope()
 
 	const subscription = useOrpcSubscription(subInput, subscribeFn, {
@@ -916,8 +910,8 @@ export function useQueryState(
 ) {
 	const errorMessage = useQueryErrorMessage(query.error, options.fallback)
 	return reactive({
-		status: computed(() => query.status.value),
-		error: computed(() => query.error.value),
+		status: query.status,
+		error: query.error,
 		errorMessage,
 		isRetrying: computed(
 			() =>

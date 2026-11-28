@@ -1,22 +1,23 @@
-import type { AnySchema, ErrorMap, Schema } from '@orpc/contract'
-import {
-	type AnyProcedure,
-	type DecoratedProcedure,
-	ORPCError
-} from '@orpc/server'
-import type { ZodType, z } from 'zod/v4'
-import type { FnBrand } from '../meta.js'
-import { LIVE_GAP, positiveInteger } from './lifecycle.js'
-import { snapshotKey } from './codec.js'
 import type {
+	AnySchema,
+	ErrorMap,
+	MergedErrorMap,
+	Schema
+} from '@orpc/contract'
+import { type AnyProcedure, ORPCError } from '@orpc/server'
+import type { ZodType, z } from 'zod/v4'
+import { isPromiseLike } from '../stream.js'
+import type {
+	BrandedProcedure,
 	FnContext,
 	FnDefinition,
-	FnRouteOptions,
-	HandlerParams,
-	MaybePromise,
-	ProcedureKey,
-	ResolvedErrorMap
+	FnRouteBase,
+	GuardResolvers,
+	HandlerBaseParams,
+	MaybePromise
 } from '../types.js'
+import { snapshotKey } from './codec.js'
+import { createZodParser, LIVE_GAP, positiveInteger } from './lifecycle.js'
 import type {
 	AuthFn,
 	Channel,
@@ -24,7 +25,7 @@ import type {
 	ChannelOptions,
 	ChannelQueueOptions,
 	ObjectSchema,
-	PublisherConfig
+	PublishBacklogConfig
 } from './pub-sub.js'
 
 /** Marks a coalesce window that ended before the next event arrived. */
@@ -62,11 +63,11 @@ export type FnLiveConfig<
 	TInput,
 	TEventSchema extends ZodType,
 	TOutput,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TEmit = never,
-	TErrors extends ErrorMap = Record<never, never>
-> = Omit<PublisherConfig, 'name'> &
-	ChannelQueueOptions & {
+	TErrors extends ErrorMap = never
+> = ChannelQueueOptions &
+	PublishBacklogConfig & {
 		/** Subscribe route name; default `${name}.live`. */
 		name?: string
 		/**
@@ -104,7 +105,8 @@ export type FnLiveConfig<
 		>
 		/** Return false to skip an event. */
 		shouldUpdate?: (
-			params: HandlerParams<TDef, TInput, TKey, TErrors> & {
+			params: HandlerBaseParams<TDef, TKey, TErrors> & {
+				input: TInput
 				event: z.output<TEventSchema>
 				previous: TOutput
 			}
@@ -149,11 +151,12 @@ type FnLiveConfigTransformer<
 	TInput,
 	TEventSchema extends ZodType,
 	TOutput,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TEmit,
 	TErrors extends ErrorMap
 > = (
-	params: HandlerParams<TDef, TInput, TKey, TErrors> & {
+	params: HandlerBaseParams<TDef, TKey, TErrors> & {
+		input: TInput
 		event: z.output<TEventSchema>
 		previous: TOutput
 		rerun: () => Promise<TOutput>
@@ -162,34 +165,40 @@ type FnLiveConfigTransformer<
 
 export type FnLiveReturn<
 	TDef extends FnDefinition,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TInput extends ObjectSchema,
 	TOutputSchema extends Schema<unknown, unknown>,
 	TOutput,
 	TEventSchema extends ZodType,
 	TEmit = never,
-	TErrors extends ErrorMap = Record<never, never>
+	TErrors extends ErrorMap = never
 > = {
-	procedure: DecoratedProcedure<
+	procedure: BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		TInput,
 		TOutputSchema,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
-	subscribe: DecoratedProcedure<
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
+	subscribe: BrandedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
 		TInput,
 		Schema<AsyncGenerator<TOutput | TEmit>, AsyncGenerator<TOutput | TEmit>>,
-		ResolvedErrorMap<TDef, TKey, TErrors>
-	> &
-		FnBrand<TDef['meta'], TKey>
+		[TErrors] extends [never]
+			? TDef['procedures'][TKey]['errors']
+			: MergedErrorMap<TDef['procedures'][TKey]['errors'], TErrors>,
+		TDef['meta'],
+		TKey
+	>
 	publish: (event: z.input<TEventSchema>) => Promise<void>
 	getSubscriptionChannelName: (params: {
 		input: z.output<TInput>
-		context: FnContext<TDef, TKey>
+		context: TDef['procedures'][TKey]['current']
 	}) => string
 	getPublishChannelName: (event: z.output<TEventSchema>) => string
 }
@@ -203,20 +212,22 @@ export interface FnLive<TDef extends FnDefinition> {
 		TInput extends ObjectSchema,
 		TOutputSchema extends ZodType,
 		TEventSchema extends ZodType,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
 		TEmit = never,
-		TErrors extends ErrorMap = Record<never, never>
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input: TInput
 			output: TOutputSchema
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				z.output<TInput>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			handler: (
-				params: HandlerParams<
-					TDef,
-					z.output<TInput>,
-					NoInfer<TKey>,
-					TErrors
-				> & {
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: z.output<TInput>
 					publish: (event: z.input<TEventSchema>) => Promise<void>
 				}
 				// The output schema parses what the handler returns: its input type.
@@ -230,7 +241,7 @@ export interface FnLive<TDef extends FnDefinition> {
 				TEmit,
 				TErrors
 			>
-		} & FnRouteOptions<TDef, TKey, z.output<TInput>, TErrors>
+		} & FnRouteBase<TDef, TKey>
 	): FnLiveReturn<
 		TDef,
 		TKey,
@@ -246,20 +257,22 @@ export interface FnLive<TDef extends FnDefinition> {
 		TInput extends ObjectSchema,
 		TOutput,
 		TEventSchema extends ZodType,
-		TKey extends ProcedureKey<TDef> = TDef['default'],
+		TKey extends keyof TDef['procedures'] & string = TDef['default'],
 		TEmit = never,
-		TErrors extends ErrorMap = Record<never, never>
+		TErrors extends ErrorMap = never
 	>(
 		options: {
 			input: TInput
 			output?: undefined
+			errors?: TErrors
+			guardResolvers?: GuardResolvers<
+				TDef['guards'],
+				z.output<TInput>,
+				TDef['procedures'][NoInfer<TKey>]['current']
+			>
 			handler: (
-				params: HandlerParams<
-					TDef,
-					z.output<TInput>,
-					NoInfer<TKey>,
-					TErrors
-				> & {
+				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
+					input: z.output<TInput>
 					publish: (event: z.input<TEventSchema>) => Promise<void>
 				}
 			) => MaybePromise<TOutput>
@@ -272,7 +285,7 @@ export interface FnLive<TDef extends FnDefinition> {
 				TEmit,
 				TErrors
 			>
-		} & FnRouteOptions<TDef, TKey, z.output<TInput>, TErrors>
+		} & FnRouteBase<TDef, TKey>
 	): FnLiveReturn<
 		TDef,
 		TKey,
@@ -355,6 +368,20 @@ export async function* streamLiveSnapshots<
 		const current = await readNext()
 		if (current.done) break
 
+		if (!coalesceMs && !opts.applyBatch) {
+			const rawNext = apply(current.value, previous)
+			const next = isPromiseLike(rawNext) ? await rawNext : rawNext
+			if (next === undefined) continue
+			if (isFnLivePatch(next)) {
+				previous = next.state as TOutput
+				yield next.emit as TEmit
+			} else {
+				previous = next
+				yield previous
+			}
+			continue
+		}
+
 		const batch: TEvent[] = [current.value]
 
 		if (coalesceMs && batch.length < maxBatchSize) {
@@ -387,7 +414,8 @@ export async function* streamLiveSnapshots<
 		}
 
 		if (opts.applyBatch) {
-			const next = await opts.applyBatch(batch, previous)
+			const rawNext = opts.applyBatch(batch, previous)
+			const next = isPromiseLike(rawNext) ? await rawNext : rawNext
 			if (next !== undefined) {
 				previous = next
 				yield previous
@@ -395,8 +423,9 @@ export async function* streamLiveSnapshots<
 			continue
 		}
 		let changed = false
-		for (const event of batch) {
-			const next = await apply(event, previous)
+		for (let i = 0; i < batch.length; i++) {
+			const rawNext = apply(batch[i]!, previous)
+			const next = isPromiseLike(rawNext) ? await rawNext : rawNext
 			if (next === undefined) continue
 			if (isFnLivePatch(next)) {
 				if (changed) {
@@ -442,7 +471,7 @@ export type GuardRunner = (params: {
 	input: unknown
 	context: unknown
 	signal: AbortSignal | undefined
-}) => Promise<void>
+}) => MaybePromise<void>
 
 /**
  * @internal Wires `fnLive` onto an `fn` and channel runtime of the same
@@ -502,23 +531,30 @@ export function createFnLive(runtime: {
 			handler: runHandler
 		})
 
-		const validate = async (schema: AnySchema, value: unknown) => {
-			const result = await schema['~standard'].validate(value)
-			if (result.issues)
-				throw new ORPCError('INTERNAL_SERVER_ERROR', {
-					message: 'Invalid live state or patch',
-					cause: result.issues
-				})
-			return result.value
+		const parseOutput = output ? createZodParser(output) : undefined
+		const validate = (schema: AnySchema, value: unknown): unknown => {
+			const raw = schema['~standard'].validate(value)
+			const finish = (
+				result: Awaited<ReturnType<AnySchema['~standard']['validate']>>
+			) => {
+				if (result.issues)
+					throw new ORPCError('INTERNAL_SERVER_ERROR', {
+						message: 'Invalid live state or patch',
+						cause: result.issues
+					})
+				return result.value
+			}
+			return isPromiseLike(raw) ? raw.then(finish) : finish(raw)
 		}
 		const runSnapshot = async (params: RuntimeParams) => {
 			// `subscribe` already ran builder middleware, input parsing, guards and
 			// extras; invoke the handler directly and validate through `output` so
 			// initial snapshots and reruns do not double-run the procedure pipeline.
 			const value = await runHandler(params)
-			if (!output) return value
+			if (!parseOutput) return value
 			try {
-				return await output.parseAsync(value)
+				const parsed = parseOutput(value)
+				return isPromiseLike(parsed) ? await parsed : parsed
 			} catch (err) {
 				throw new ORPCError('INTERNAL_SERVER_ERROR', {
 					message: 'Output validation failed',
@@ -569,6 +605,10 @@ export function createFnLive(runtime: {
 					}
 
 					const rerun = () => runSnapshot(params)
+					const hasReauthorize =
+						live.reauthorize !== undefined && live.reauthorize !== true
+					const needsAuthorize =
+						(rerunGuards && subscribeGuards !== undefined) || hasReauthorize
 					const authorize = async () => {
 						// A rerun calls the snapshot handler directly, past the
 						// procedure's middleware, so the guards run here.
@@ -578,59 +618,83 @@ export function createFnLive(runtime: {
 								context: params.context,
 								signal: params.signal
 							})
-						if (
-							live.reauthorize &&
-							live.reauthorize !== true &&
-							!(await live.reauthorize({
+						if (hasReauthorize) {
+							const raw = (
+								live.reauthorize as Exclude<
+									typeof live.reauthorize,
+									true | undefined
+								>
+							)({
 								input: params.input,
 								context: params.context,
 								ctx: params.context
-							}))
-						)
-							throw new ORPCError('FORBIDDEN')
+							})
+							const ok = isPromiseLike(raw) ? await raw : raw
+							if (!ok) throw new ORPCError('FORBIDDEN')
+						}
 					}
 					const apply = async (event: unknown, previous: unknown) => {
-						await authorize()
+						if (needsAuthorize) await authorize()
 						if (event === LIVE_GAP) return rerun()
-						if (
-							live.shouldUpdate &&
-							!(await live.shouldUpdate({ ...params, event, previous }))
-						)
-							return undefined
+						if (live.shouldUpdate) {
+							const rawShould = live.shouldUpdate({
+								...params,
+								event,
+								previous
+							})
+							const should = isPromiseLike(rawShould)
+								? await rawShould
+								: rawShould
+							if (!should) return undefined
+						}
 						if (!live.transformerFn) return rerun()
-						const next = await live.transformerFn({
+						const rawNext = live.transformerFn({
 							...params,
 							event,
 							previous,
 							rerun
 						})
+						const next = isPromiseLike(rawNext) ? await rawNext : rawNext
 						if (next === undefined) return undefined
 						if (isFnLivePatch(next)) {
 							if (!live.emitSchema)
 								throw new TypeError('orpc-fn: live patches require emitSchema')
+							const validState = validate(
+								live.stateSchema as AnySchema,
+								next.state
+							)
+							const validEmit = validate(live.emitSchema, next.emit)
 							return fnLivePatch(
-								await validate(live.stateSchema as AnySchema, next.state),
-								await validate(live.emitSchema, next.emit)
+								isPromiseLike(validState) ? await validState : validState,
+								isPromiseLike(validEmit) ? await validEmit : validEmit
 							)
 						}
-						return validate(live.stateSchema as AnySchema, next)
+						const validNext = validate(live.stateSchema as AnySchema, next)
+						return isPromiseLike(validNext) ? await validNext : validNext
 					}
 					// What the client last received, to skip a rerun that changed nothing.
 					let sent: string | undefined
 					const applyBatch = live.transformerFn
 						? undefined
 						: async (events: readonly unknown[], previous: unknown) => {
-								await authorize()
+								if (needsAuthorize) await authorize()
 								let invalidated = false
-								for (const event of events)
-									if (
-										event === LIVE_GAP ||
-										!live.shouldUpdate ||
-										(await live.shouldUpdate({ ...params, event, previous }))
-									) {
+								for (let i = 0; i < events.length; i++) {
+									const event = events[i]
+									if (event === LIVE_GAP || !live.shouldUpdate) {
 										invalidated = true
 										break
 									}
+									const rawShould = live.shouldUpdate({
+										...params,
+										event,
+										previous
+									})
+									if (isPromiseLike(rawShould) ? await rawShould : rawShould) {
+										invalidated = true
+										break
+									}
+								}
 								if (!invalidated) return undefined
 								const next = await rerun()
 								if (live.skipUnchanged === false) return next

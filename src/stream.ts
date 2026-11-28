@@ -1,3 +1,11 @@
+export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		typeof (value as PromiseLike<unknown>).then === 'function'
+	)
+}
+
 /** A value oRPC streams to the client (an async generator or iterator). */
 export function isAsyncIteratorObject(
 	value: unknown

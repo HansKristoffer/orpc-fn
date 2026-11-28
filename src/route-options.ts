@@ -5,6 +5,8 @@ import {
 } from '@orpc/contract'
 import { ROUTE_OPTION_KEYS } from './types.js'
 
+const ROUTE_OPTION_SET: ReadonlySet<string> = new Set(ROUTE_OPTION_KEYS)
+
 type Resolver = (params: {
 	input: unknown
 	context: unknown
@@ -59,9 +61,9 @@ export function normalizeRoute(
 	const route: Record<string, unknown> = {}
 	const guardChecks: Array<[string, unknown]> = []
 	for (const [option, value] of Object.entries(rest)) {
-		if ((ROUTE_OPTION_KEYS as readonly string[]).includes(option))
-			route[option] = value
-		else if (isGuard(option)) {
+		if (ROUTE_OPTION_SET.has(option)) {
+			if (value !== undefined) route[option] = value
+		} else if (isGuard(option)) {
 			if (value !== undefined) guardChecks.push([option, value])
 		} else
 			throw new TypeError(

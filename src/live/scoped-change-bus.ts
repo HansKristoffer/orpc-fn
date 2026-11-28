@@ -2,16 +2,18 @@ import { type ZodType, z } from 'zod/v4'
 import type {
 	AnyFnContext,
 	FnDefinition,
-	FnRouteOptions,
 	GuardOptions,
-	ProcedureKey,
+	MaybePromise,
 	ProcedureOption
 } from '../types.js'
 import type {
+	AuthFn,
+	ChannelQueueOptions,
 	CreatePubSub,
+	FilterFn,
 	ObjectSchema,
 	PubSub,
-	PubSubOptions
+	PublisherConfig
 } from './pub-sub.js'
 
 /** Where a change bus partitions its channels, e.g. one per organization. */
@@ -32,7 +34,7 @@ export type ScopedChangeBus<
 	TDef extends FnDefinition,
 	TInputSchema extends ObjectSchema,
 	TEventSchema extends ZodType,
-	TKey extends ProcedureKey<TDef>,
+	TKey extends keyof TDef['procedures'] & string,
 	TScopeEvent
 > = PubSub<TDef, TInputSchema, TEventSchema, TKey> & {
 	channel: ChangeBusChannel<AnyFnContext<TDef>, TScopeEvent>
@@ -73,28 +75,36 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 	return <
 		TEventSchema extends ZodType<TScopeEvent>,
 		TInputSchema extends ObjectSchema = typeof noInput,
-		TKey extends ProcedureKey<TDef> = TDef['default']
+		TKey extends keyof TDef['procedures'] & string = TDef['default']
 	>(
-		options: Omit<
-			PubSubOptions<TDef, TInputSchema, TEventSchema, NoInfer<TKey>>,
-			'channel' | 'inputSchema' | 'authFn'
-		> &
-			Partial<
-				Pick<
-					PubSubOptions<TDef, TInputSchema, TEventSchema, NoInfer<TKey>>,
-					'authFn'
-				>
-			> &
+		options: PublisherConfig &
+			ChannelQueueOptions &
 			GuardOptions<TDef['guards']> &
-			Pick<
-				FnRouteOptions<TDef, TKey, z.output<TInputSchema>>,
-				'meta' | 'guardResolvers'
-			> &
 			ProcedureOption<TDef, TKey> & {
 				/** Channel prefix; the scope key is appended as `${prefix}:${scope}`. */
 				prefix: string
 				/** What the subscriber provides (default: no input). */
 				inputSchema?: TInputSchema
+				eventSchema: TEventSchema
+				filterFn?: FilterFn<z.output<TInputSchema>, z.output<TEventSchema>>
+				authFn?: AuthFn<
+					z.output<TInputSchema>,
+					TDef['procedures'][NoInfer<TKey>]['current']
+				>
+				overflowMarker?: (
+					input: z.output<TInputSchema>
+				) => z.output<TEventSchema> | null
+				tags?: TDef['tag'][]
+				summary?: string
+				description?: string
+				meta?: TDef['meta']
+				guardResolvers?: {
+					[K in keyof TDef['guards']]?: (params: {
+						input: z.output<TInputSchema>
+						context: TDef['procedures'][NoInfer<TKey>]['current']
+						signal: AbortSignal | undefined
+					}) => MaybePromise<GuardOptions<TDef['guards']>[K]>
+				}
 			}
 	): ScopedChangeBus<TDef, TInputSchema, TEventSchema, TKey, TScopeEvent> => {
 		const { prefix, ...pubsubOptions } = options

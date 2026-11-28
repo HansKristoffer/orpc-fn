@@ -40,6 +40,7 @@ export {
 } from './router.js'
 export type {
 	AnyFnContext,
+	BrandedProcedure,
 	BuilderLike,
 	CurrentContextOf,
 	Fn,
@@ -47,10 +48,13 @@ export type {
 	FnContext,
 	FnDefinition,
 	FnProcedure,
+	FnRouteBase,
 	FnRouteOptions,
 	Guard,
 	GuardOptions,
 	GuardParams,
+	GuardResolvers,
+	HandlerBaseParams,
 	HandlerParams,
 	InitialContextOf,
 	ProcedureContext,

@@ -7,6 +7,7 @@ import {
 } from '@orpc/json-schema'
 import { ZodToJsonSchemaConverter } from '@orpc/zod'
 import type { SchemaIssue } from './issues.js'
+import { isPromiseLike } from './stream.js'
 
 export type JsonSchema = Record<string, unknown>
 
@@ -144,7 +145,7 @@ export function rawInputSchema<TIn>(
 					result: Awaited<ReturnType<AnySchema['~standard']['validate']>>
 				) => (result.issues ? { issues: result.issues } : { value: coerced })
 				const result = schema['~standard'].validate(coerced)
-				return result instanceof Promise ? result.then(finish) : finish(result)
+				return isPromiseLike(result) ? result.then(finish) : finish(result)
 			},
 			jsonSchema: { input: jsonSchema, output: jsonSchema }
 		}

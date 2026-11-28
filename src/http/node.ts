@@ -7,10 +7,11 @@ import type {
 } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { isPromiseLike } from '../stream.js'
 import {
 	compressBytes,
 	compressionKind,
-	createFlushingCompressor,
+	createCoalescedCompressor,
 	type Encoding,
 	MIN_COMPRESS_BYTES,
 	negotiateEncoding,
@@ -18,14 +19,19 @@ import {
 	weakenEtag
 } from './compression.js'
 
+const EMPTY_BUFFER = Buffer.alloc(0)
+
 /** Node request headers as Web `Headers` (HTTP/2 pseudo-headers dropped). */
 export function toWebHeaders(raw: IncomingHttpHeaders): Headers {
 	const headers = new Headers()
-	for (const [key, value] of Object.entries(raw)) {
-		if (value === undefined || key.startsWith(':')) continue
-		if (Array.isArray(value))
-			for (const item of value) headers.append(key, item)
-		else headers.append(key, value)
+	for (const key in raw) {
+		const value = raw[key]
+		if (value === undefined || key.charCodeAt(0) === 58 /* ':' */) continue
+		if (Array.isArray(value)) {
+			for (let i = 0; i < value.length; i++) headers.append(key, value[i]!)
+		} else {
+			headers.append(key, value)
+		}
 	}
 	return headers
 }
@@ -122,8 +128,32 @@ export async function withNodeCompression<T>(
 		res.removeHeader('accept-ranges')
 	}
 
-	// Wraps `res` for the response's kind; false leaves it as oRPC wrote it.
-	const start = (): boolean => {
+	const finishJson = (raw: Buffer, callback: Callback | undefined) => {
+		restore()
+		if (raw.byteLength < MIN_COMPRESS_BYTES) {
+			endRaw.call(res, raw, ...(callback ? [callback] : []))
+			return
+		}
+		const compressed = compressBytes(encoding, raw)
+		if (isPromiseLike(compressed)) {
+			compressed.then(
+				(body) => {
+					// The client may have gone while the body compressed.
+					if (res.destroyed) return
+					setEncodedHeaders(body.byteLength)
+					endRaw.call(res, body, ...(callback ? [callback] : []))
+				},
+				(error: Error) => res.destroy(error)
+			)
+			return
+		}
+		setEncodedHeaders(compressed.byteLength)
+		endRaw.call(res, compressed, ...(callback ? [callback] : []))
+	}
+
+	// Wraps `res` for the response's kind; returns true when single-call JSON
+	// already ended `res` directly so the outer `end` wrapper does not re-send.
+	const start = (ending: boolean, args: WriteArgs): boolean => {
 		restore()
 		const kind = res.headersSent
 			? undefined
@@ -131,20 +161,29 @@ export async function withNodeCompression<T>(
 		if (kind === 'batch-stream') {
 			setEncodedHeaders()
 			streamCompressed(res, encoding, writeRaw, endRaw)
-		} else if (kind === 'json') {
-			collectBody(res, async (raw, callback) => {
-				restore()
-				let body: Uint8Array = raw
-				if (raw.byteLength >= MIN_COMPRESS_BYTES) {
-					body = await compressBytes(encoding, raw)
-					// The client may have gone while the body compressed.
-					if (res.destroyed) return
-					setEncodedHeaders(body.byteLength)
-				}
-				endRaw.call(res, body, ...(callback ? [callback] : []))
-			})
+			return false
 		}
-		return kind !== undefined
+		if (kind === 'json') {
+			// Single-call `res.end(body)` (oRPC's standard JSON write) skips chunk buffering.
+			if (ending) {
+				const first = args[0]
+				if (
+					typeof first === 'string' &&
+					Buffer.byteLength(
+						first,
+						typeof args[1] === 'string' ? (args[1] as BufferEncoding) : 'utf8'
+					) < MIN_COMPRESS_BYTES
+				) {
+					endRaw.call(res, ...args)
+					return true
+				}
+				finishJson(chunkOf(args) ?? EMPTY_BUFFER, callbackOf(args))
+				return true
+			}
+			collectBody(res, finishJson)
+			return false
+		}
+		return false
 	}
 
 	res.writeHead = ((statusCode: number, ...rest: unknown[]) => {
@@ -164,11 +203,11 @@ export async function withNodeCompression<T>(
 		return res
 	}) as typeof res.writeHead
 	res.write = ((...args: WriteArgs) => {
-		start()
+		start(false, args)
 		return (res.write as Write).call(res, ...args)
 	}) as typeof res.write
 	res.end = ((...args: WriteArgs) => {
-		start()
+		if (start(true, args)) return res
 		return (res.end as End).call(res, ...args)
 	}) as typeof res.end
 
@@ -183,7 +222,7 @@ export async function withNodeCompression<T>(
 /** Buffers what is written to `res` and hands the whole body to `onEnd`. */
 function collectBody(
 	res: ServerResponse,
-	onEnd: (raw: Buffer, callback: Callback | undefined) => Promise<void>
+	onEnd: (raw: Buffer, callback: Callback | undefined) => void
 ): void {
 	const chunks: Buffer[] = []
 	res.write = ((...args: WriteArgs) => {
@@ -194,37 +233,56 @@ function collectBody(
 	}) as typeof res.write
 	res.end = ((...args: WriteArgs) => {
 		const chunk = chunkOf(args)
-		if (chunk) chunks.push(chunk)
-		onEnd(Buffer.concat(chunks), callbackOf(args)).catch((error: Error) =>
-			res.destroy(error)
-		)
+		let body: Buffer
+		if (chunks.length === 0) {
+			body = chunk ?? EMPTY_BUFFER
+		} else {
+			if (chunk) chunks.push(chunk)
+			body = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
+		}
+		try {
+			onEnd(body, callbackOf(args))
+		} catch (error) {
+			res.destroy(error as Error)
+		}
 		return res
 	}) as typeof res.end
 }
 
-/** Routes what is written to `res` through a compressor that flushes each chunk. */
+/** Routes what is written to `res` through a coalesced-flush compressor. */
 function streamCompressed(
 	res: ServerResponse,
 	encoding: Encoding,
 	write: Write,
 	end: End
 ): void {
-	const compressor = createFlushingCompressor(encoding)
+	const {
+		stream: compressor,
+		flushSoon,
+		markEnded
+	} = createCoalescedCompressor(encoding)
 	compressor.on('data', (chunk: Buffer) => write.call(res, chunk))
 	compressor.once('end', () => end.call(res))
 	compressor.once('error', (error) => res.destroy(error))
-	res.once('close', () => compressor.destroy())
+	res.once('close', () => {
+		markEnded()
+		compressor.destroy()
+	})
 
 	// Results are already in memory, so the compressor buffers instead of
 	// pushing back on the pipe.
 	res.write = ((...args: WriteArgs) => {
 		const chunk = chunkOf(args)
-		if (chunk) compressor.write(chunk, callbackOf(args))
+		if (chunk) {
+			compressor.write(chunk, callbackOf(args))
+			flushSoon()
+		}
 		return true
 	}) as typeof res.write
 	res.end = ((...args: WriteArgs) => {
 		const chunk = chunkOf(args)
 		if (chunk) compressor.write(chunk)
+		markEnded()
 		compressor.end(callbackOf(args))
 		return res
 	}) as typeof res.end

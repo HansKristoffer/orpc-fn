@@ -16,11 +16,11 @@ import {
 	type MountOptions,
 	type MountTarget,
 	markArrival,
-	matchesPrefix,
 	msSinceArrival,
 	normalizeExpoOrigin,
 	type OpenApiMountOptions,
 	type Path,
+	pathnameOf,
 	type RequestTiming,
 	timed
 } from './http/mount.js'
@@ -134,12 +134,16 @@ export function createNodeHandler<R extends AnyRouter>(
 		try {
 			// oRPC reads Express's `originalUrl` too, so prefixes stay absolute.
 			const url = (req as { originalUrl?: string }).originalUrl ?? req.url
-			const path = new URL(url ?? '/', 'http://localhost').pathname
-			const candidates = mounts.filter((mount) =>
-				matchesPrefix(path, mount.prefix)
-			)
+			const path = pathnameOf(url ?? '/')
+			let firstMatch = -1
+			for (let i = 0; i < mounts.length; i++) {
+				if (mounts[i]!.matches(path)) {
+					firstMatch = i
+					break
+				}
+			}
 
-			if (candidates.length) {
+			if (firstMatch !== -1) {
 				const context = await createRequestContext(
 					options,
 					req,
@@ -149,7 +153,9 @@ export function createNodeHandler<R extends AnyRouter>(
 				if (context instanceof Response)
 					return await sendWebResponse(res, context)
 
-				for (const mount of candidates) {
+				for (let i = firstMatch; i < mounts.length; i++) {
+					const mount = mounts[i]!
+					if (i > firstMatch && !mount.matches(path)) continue
 					const handler = await mount.handler()
 					const handle = () =>
 						handler.handle(req, res, { prefix: mount.prefix, context })

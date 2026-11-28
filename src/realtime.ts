@@ -1,6 +1,16 @@
 // Framework-free subscription and invalidation logic shared by `orpc-fn/vue`
 // and `orpc-fn/react`. Not a public subpath: each framework wraps it.
 import type { FnLogger } from './logger.js'
+import { EMPTY_META, rpcJson } from './rpc-json.js'
+
+/** Stable key for subscription inputs, preserving Date/BigInt/Map/Set and key order. */
+export function serializeInputKey(
+	input: unknown,
+	hash: (key: readonly unknown[]) => string
+): string {
+	const { json, meta } = rpcJson.serializeJson(input)
+	return hash([json, meta ?? EMPTY_META])
+}
 
 export type LiveConnectionStatus =
 	| 'idle'
