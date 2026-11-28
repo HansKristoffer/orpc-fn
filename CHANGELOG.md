@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/HansKristoffer/orpc-fn/compare/v0.14.0...v0.14.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* let apps emit declarations for routes, routers and createFn exports ([#47](https://github.com/HansKristoffer/orpc-fn/issues/47)) ([e98d69d](https://github.com/HansKristoffer/orpc-fn/commit/e98d69d032afff2ab683a82dfa233eeb8b7a0db0))
+
 ## [0.14.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.13.0...v0.14.0) (2026-11-26)
 
 
