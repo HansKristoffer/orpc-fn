@@ -542,6 +542,28 @@ orpc-fn stream-manifest src/router.ts#appRouter --out ../web/src/stream-paths.ts
 
 `--out x.json` writes JSON instead, and `--name` renames the export. The CLI imports the router, so that module's side effects (database clients, SDKs) still run; it exits when done rather than waiting on their open handles. Run TypeScript routers with `bun`, `tsx` or Node ≥ 22.18. Mark custom iterator routes with `stream: true` or use oRPC's `eventIterator` output schema. Generated live/pubsub routes are marked automatically. `batch.exclude` remains an escape hatch, and the legacy `subscribe` naming heuristic remains as a fallback.
 
+### Router types in another repository
+
+When the client lives in another repository, emit the backend's declarations and install them there as a package whose `types` points at the router's file:
+
+```sh
+tsc -p tsconfig.json --declaration --emitDeclarationOnly --noEmit false --rootDir src --outDir api-types
+```
+
+```ts
+// backend: export the router and its type
+export const router = createRouter({ cats: { list, create } })
+export type AppRouter = typeof router
+
+// client repository, with the emitted files installed as `@app/api-types`
+import type { AppRouter } from '@app/api-types'
+export const client: RouterClient<AppRouter> = createORPCClient(createRpcLink({ url: '/rpc' }))
+```
+
+The client repository needs the declarations plus `orpc-fn`, `@orpc/server`, `@orpc/contract`, `@orpc/client` and `zod`, and any package whose types your inputs, outputs or builder contexts use. The declarations name those packages' types directly (`z.ZodObject<…, "strip", z.ZodTypeAny, …>`, `import("@orpc/server").DecoratedProcedure<…>`), so both sides must be on the same Zod major and the same oRPC version. With `skipLibCheck`, a type the declarations cannot resolve turns into `any` without an error, so assert one route's input or output type in the client. CI emits and consumes a router this way on TypeScript 5.4.5 and the current version, with Bundler and NodeNext resolution.
+
+You lose one thing compared with importing the type from the same repository: a breaking change to a route no longer fails type-check in the same commit as its callers. The client sees it only when it installs the new declarations.
+
 ## `orpc-fn/expo`
 
 Expo itself is passed in, not imported. The fetch must resolve to a response with the members oRPC reads (`expo/fetch` does).

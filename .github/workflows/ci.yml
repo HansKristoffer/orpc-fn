@@ -61,6 +61,8 @@ jobs:
       - run: bun run test:consumers
       # A Next.js Pages Router app on TypeScript 5.4.5 and Zod 3.
       - run: bun run test:consumers:next-pages
+      # A router's emitted declarations, used by a client that has only them.
+      - run: bun run test:consumers:shared-types
       - run: bun run verify:package
 
   consumers:

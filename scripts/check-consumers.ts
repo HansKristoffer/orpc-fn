@@ -60,28 +60,100 @@ async function checkNextPages() {
 	// `skipLibCheck` hides errors inside declarations, ours included: a type
 	// TypeScript 5.4 cannot read would silently become `any`. So check again
 	// without it and fail on what our own declarations report (oRPC's need 5.7).
+	await failOnErrorsIn(
+		'tsconfig.json',
+		'node_modules/orpc-fn/',
+		"orpc-fn's declarations do not compile on TypeScript 5.4.5"
+	)
+	console.log('Packed consumer passed (next-pages, TypeScript 5.4.5)')
+}
+
+/** Fails on the errors `tsc` reports in files under `prefix`, `skipLibCheck` off. */
+async function failOnErrorsIn(project: string, prefix: string, what: string) {
 	const strict = Bun.spawn(
-		[
-			...tsc,
-			'-p',
-			'tsconfig.json',
-			'--skipLibCheck',
-			'false',
-			'--pretty',
-			'false'
-		],
+		[...tsc, '-p', project, '--skipLibCheck', 'false', '--pretty', 'false'],
 		{ cwd: fixture, stdout: 'pipe', stderr: 'inherit' }
 	)
 	const output = await new Response(strict.stdout).text()
 	await strict.exited
-	const ours = output
-		.split('\n')
-		.filter((line) => line.startsWith('node_modules/orpc-fn/'))
-	if (ours.length)
-		throw new Error(
-			`orpc-fn's declarations do not compile on TypeScript 5.4.5:\n${ours.join('\n')}`
-		)
-	console.log('Packed consumer passed (next-pages, TypeScript 5.4.5)')
+	const errors = output.split('\n').filter((line) => line.startsWith(prefix))
+	if (errors.length) throw new Error(`${what}:\n${errors.join('\n')}`)
+}
+
+/**
+ * A backend's router types shared with another repository: emit the
+ * backend's declarations (`tsc --declaration`) against the packed package,
+ * install them as `api-types` in a client project that has only them and
+ * the peers, and type-check (and emit) the client. On TypeScript 5.4.5, the
+ * oldest we support with `skipLibCheck`, and on ours; Zod 3 as in
+ * `next-pages`.
+ */
+async function checkSharedTypes() {
+	await install([
+		tarball,
+		...[
+			'@orpc/server',
+			'@orpc/contract',
+			'@orpc/client',
+			'@orpc/tanstack-query'
+		].map((name) => `${name}@${lockedVersion(name)}`),
+		'zod@3.25.76',
+		'@types/node@22'
+	])
+	const source = join(root, 'tests/consumers/shared-types')
+	for (const typescript of ['5.4.5', rootTypeScript]) {
+		await install([`typescript@${typescript}`])
+		for (const resolution of ['Bundler', 'NodeNext']) {
+			const label = `TypeScript ${typescript}, ${resolution}`
+			await rm(join(fixture, 'server'), { recursive: true, force: true })
+			await rm(join(fixture, 'client'), { recursive: true, force: true })
+			await cp(source, fixture, { recursive: true })
+			const compilerOptions = {
+				target: 'ES2022',
+				module: resolution === 'NodeNext' ? 'NodeNext' : 'ESNext',
+				moduleResolution: resolution,
+				strict: true,
+				types: ['node'],
+				// oRPC's own declarations need TypeScript 5.7.
+				skipLibCheck: true,
+				declaration: true,
+				emitDeclarationOnly: true
+			}
+			const api = join(fixture, 'client/node_modules/api-types')
+			await writeFile(
+				join(fixture, 'server/tsconfig.json'),
+				JSON.stringify({
+					compilerOptions: { ...compilerOptions, rootDir: '.', outDir: api },
+					files: ['rpc.ts']
+				})
+			)
+			await run([...tsc, '-p', 'server/tsconfig.json'])
+			await writeFile(
+				join(api, 'package.json'),
+				JSON.stringify({
+					name: 'api-types',
+					type: 'module',
+					exports: { '.': { types: './rpc.d.ts' } }
+				})
+			)
+			await writeFile(
+				join(fixture, 'client/tsconfig.json'),
+				JSON.stringify({
+					compilerOptions: { ...compilerOptions, rootDir: '.', outDir: 'dist' },
+					files: ['client.ts']
+				})
+			)
+			await run([...tsc, '-p', 'client/tsconfig.json'])
+			// `skipLibCheck` would turn a type the emitted file cannot resolve
+			// into `any` without an error.
+			await failOnErrorsIn(
+				'client/tsconfig.json',
+				'client/node_modules/api-types/',
+				`The emitted router declarations do not compile (${label})`
+			)
+			console.log(`Shared router types passed (${label})`)
+		}
+	}
 }
 const install = (packages: string[]) =>
 	run([
@@ -286,7 +358,11 @@ try {
 		join(fixture, 'package.json'),
 		JSON.stringify({ private: true, type: 'module' })
 	)
-	await (profile === 'next-pages' ? checkNextPages() : checkPeers())
+	await (profile === 'next-pages'
+		? checkNextPages()
+		: profile === 'shared-types'
+			? checkSharedTypes()
+			: checkPeers())
 } finally {
 	await rm(fixture, { recursive: true, force: true })
 }

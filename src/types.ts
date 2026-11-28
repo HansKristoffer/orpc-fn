@@ -14,12 +14,8 @@ import type {
 	MergedContext,
 	Procedure
 } from '@orpc/server'
-import type { StoredFnMeta } from './meta.js'
-import type {
-	LibraryBrand,
-	NativeErrors,
-	OpenAPIRoute
-} from './compatibility.js'
+import type { FnBrand } from './meta.js'
+import type { NativeErrors, OpenAPIRoute } from './compatibility.js'
 import type { BoundCall } from './bound-call.js'
 import type { FnLogger } from './logger.js'
 import type { SpanLike } from './otel.js'
@@ -394,7 +390,7 @@ export type FnProcedure<
 	TOutputSchema,
 	ResolvedErrorMap<TDef, TKey, TErrors>
 > &
-	LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+	FnBrand<TDef['meta'], TKey>
 
 type InputOf<T> = [T] extends [AnySchema] ? InferSchemaOutput<T> : unknown
 type ReturnOf<TOut, TReturn> = [TOut] extends [AnySchema]
@@ -436,7 +432,7 @@ export interface Fn<TDef extends FnDefinition> {
 		TOut,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 
 	// 2. With input, inferred output
 	<
@@ -464,7 +460,7 @@ export interface Fn<TDef extends FnDefinition> {
 		Schema<TReturn, TReturn>,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 
 	// 3. No input, with output schema
 	<
@@ -486,7 +482,7 @@ export interface Fn<TDef extends FnDefinition> {
 		TOut,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 
 	// 4. No input, inferred output
 	<
@@ -508,7 +504,7 @@ export interface Fn<TDef extends FnDefinition> {
 		Schema<TReturn, TReturn>,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 
 	// 5. Never matches valid code first; it only words the type errors, which
 	// TypeScript reports against the last overload.
@@ -534,7 +530,7 @@ export interface Fn<TDef extends FnDefinition> {
 		[TOut] extends [AnySchema] ? TOut : Schema<TReturn, TReturn>,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 }
 
 /** What `fn.completed` reports, and what `onCompleted` receives. */

@@ -18,7 +18,9 @@ export {
 export {
 	defineMeta,
 	FN_META_KEY,
+	type FnBrand,
 	type FnMeta,
+	type FnMetaOf,
 	readFnMeta,
 	withFnMeta
 } from './meta.js'

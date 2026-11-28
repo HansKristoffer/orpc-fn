@@ -9,25 +9,19 @@ import { type AnyProcedure, ORPCError, os } from '@orpc/server'
 import { decorateProcedure, procedureDefinition } from './compatibility.js'
 import { type BoundCall, createBoundCall } from './bound-call.js'
 import { isExpectedClientError, markExpected } from './expected-client-error.js'
-import {
-	createFnLive,
-	type FnLive,
-	fnLivePatch,
-	type GuardRunner
-} from './live/fn-live.js'
-import {
-	type CreatePublisher,
-	type CreatePubSub,
-	createLiveRuntime,
-	type PubSubRuntimeOptions
-} from './live/pub-sub.js'
+import { createFnLive, fnLivePatch, type GuardRunner } from './live/fn-live.js'
+// `FnFactory` takes these from the `orpc-fn/live` entry, not their own files:
+// it puts that entry in every program that uses `createFn`, so declarations
+// an app emits for `fnLive` & co. can name them as `orpc-fn/live` types.
+import type { CreatePublisher, CreatePubSub, FnLive } from './live/index.js'
+import { createLiveRuntime, type PubSubRuntimeOptions } from './live/pub-sub.js'
 import {
 	createDefaultLogger,
 	protectLogger,
 	type FnLogger,
 	type LogAttributes
 } from './logger.js'
-import { type FnMeta, readFnMeta } from './meta.js'
+import { type FnMeta, type FnMetaOf, readFnMeta } from './meta.js'
 import {
 	type AttributeValue,
 	createTracing,
@@ -300,7 +294,7 @@ export type FnFactory<TDef extends FnDefinition> = {
 	/** `readFnMeta`, with guard values typed by this factory's guards. */
 	readMeta: <T extends AnyProcedure | AnyProcedureContract>(
 		procedure: T
-	) => Omit<ReturnType<typeof readFnMeta<T>>, 'guards' | 'dynamicGuards'> & {
+	) => Omit<FnMetaOf<T>, 'guards' | 'dynamicGuards'> & {
 		guards: GuardOptions<TDef['guards']>
 		dynamicGuards: readonly (keyof TDef['guards'] & string)[]
 	}

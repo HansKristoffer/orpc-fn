@@ -1,9 +1,8 @@
-import type { LibraryBrand } from '../compatibility.js'
 import type { Schema } from '@orpc/contract'
 import { type DecoratedProcedure, ORPCError } from '@orpc/server'
 import type { ZodObject, ZodRawShape, ZodType, z } from 'zod/v4'
 import type { FnLogger } from '../logger.js'
-import type { StoredFnMeta } from '../meta.js'
+import type { FnBrand } from '../meta.js'
 import {
 	errorAttributes,
 	errorMessageOf,
@@ -180,7 +179,7 @@ export type PubSub<
 		>,
 		TDef['procedures'][TKey]['errors']
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 	publish: (data: z.input<TEventSchema>) => Promise<void>
 	/** Publish a batch in one atomic round-trip; items may target different channels. */
 	publishMany: (items: readonly z.input<TEventSchema>[]) => Promise<void>

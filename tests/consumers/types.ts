@@ -10,7 +10,9 @@ import {
 import {
 	createFn,
 	errorStatusOf,
+	type FnBrand,
 	type FnLogger,
+	type FnMetaOf,
 	readFnMeta,
 	isExpectedClientError
 } from 'orpc-fn'
@@ -237,6 +239,22 @@ const flagsOf: string[] | undefined = readMeta(inOut).guards.neededFeatureFlags
 void flagsOf
 const name: string | undefined = readFnMeta(inOut).name
 void [readOnly, name]
+// The public names emitted declarations use for a route's meta and key.
+type RouteMeta = { readOnly?: boolean; risk?: 'low' | 'high' }
+export type MetaNames = [
+	Assert<typeof inOut extends FnBrand<RouteMeta, 'protected'> ? true : false>,
+	Assert<
+		Equal<FnMetaOf<typeof inOut>, ReturnType<typeof readFnMeta<typeof inOut>>>
+	>,
+	Assert<Equal<FnMetaOf<typeof inOut>['meta'], Partial<RouteMeta>>>,
+	Assert<Equal<FnMetaOf<typeof inOut>['procedure'], 'protected' | undefined>>,
+	Assert<
+		Equal<
+			FnMetaOf<ReturnType<typeof os.handler>>['meta'],
+			Partial<Record<string, unknown>>
+		>
+	>
+]
 
 // ── Live ────────────────────────────────────────────────────────────────────
 const events = createPubSub({
