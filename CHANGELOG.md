@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2](https://github.com/HansKristoffer/orpc-fn/compare/v0.14.1...v0.14.2) (2026-11-28)
+
+
+### Performance Improvements
+
+* simplify core pipeline, speed up HTTP/live paths, and reduce type-checking overhead ([#49](https://github.com/HansKristoffer/orpc-fn/issues/49)) ([083f860](https://github.com/HansKristoffer/orpc-fn/commit/083f860b996b7e742d69ab29163b67153ebf20b4))
+
 ## [0.14.1](https://github.com/HansKristoffer/orpc-fn/compare/v0.14.0...v0.14.1) (2026-11-28)
 
 
