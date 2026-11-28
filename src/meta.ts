@@ -6,7 +6,6 @@ import {
 import type { AnyProcedure } from '@orpc/server'
 import {
 	FN_META_KEY,
-	type LibraryMeta,
 	openapiRoute,
 	procedureDefinition,
 	readStoredFnMeta,
@@ -52,13 +51,11 @@ export const not =
 	(procedure, path) =>
 		!filter(procedure, path)
 
-export type StoredFnMeta<
-	TMeta extends object = Record<string, unknown>,
-	TKey extends string = string
-> = {
+/** What `fn()` stores under `FN_META_KEY` in oRPC's procedure meta. */
+export type StoredFnMeta = {
 	name: string
-	procedure: TKey
-	meta: TMeta
+	procedure: string
+	meta: Record<string, unknown>
 	stream: boolean
 	/** Guard values set on the route. */
 	guards?: Record<string, unknown>
@@ -97,18 +94,38 @@ export type FnMeta<
 	dynamicGuards: readonly string[]
 }
 
-/** Read what `fn()` (and oRPC) recorded on a procedure. */
-type MetaFrom<T> = [LibraryMeta<T>] extends [never]
+/**
+ * The type-only property `fn()`, `fnLive()` and `createPubSub()` add to the
+ * procedures they return, so `readFnMeta` knows the route's meta type and
+ * procedure key. It never exists at runtime. Exported so the declarations
+ * an app emits for its routes and routers (`tsc --declaration`) can name it.
+ */
+export type FnBrand<TMeta extends object, TKey extends string> = {
+	readonly '~orpc-fn'?: { meta: TMeta; procedure: TKey }
+}
+
+type BrandOf<T> = T extends { readonly '~orpc-fn'?: infer TStored }
+	? Exclude<TStored, undefined>
+	: never
+
+type MetaFrom<T> = [BrandOf<T>] extends [never]
 	? Record<string, unknown>
-	: LibraryMeta<T> extends StoredFnMeta<infer M, string>
+	: BrandOf<T> extends { meta: infer M extends object }
 		? M
 		: Record<string, unknown>
 
-type KeyFrom<T> = [LibraryMeta<T>] extends [never]
+type KeyFrom<T> = [BrandOf<T>] extends [never]
 	? string
-	: LibraryMeta<T> extends StoredFnMeta<object, infer K>
+	: BrandOf<T> extends { procedure: infer K extends string }
 		? K
 		: string
+
+/**
+ * What `readFnMeta` returns for `T`: the app's meta type and the procedure
+ * key of a `fn()` route, `Record<string, unknown>` and `string` for any other
+ * procedure.
+ */
+export type FnMetaOf<T> = FnMeta<MetaFrom<T>, KeyFrom<T>>
 
 /** Declares the route metadata contract; it does not provide defaults. */
 export function defineMeta<T extends object>(): T {
@@ -118,7 +135,7 @@ export function defineMeta<T extends object>(): T {
 /** Also reads the procedures a `ProcedureFilter` or a router walk gets. */
 export function readFnMeta<T extends AnyProcedure | AnyProcedureContract>(
 	procedure: T
-): FnMeta<MetaFrom<T>, KeyFrom<T>> {
+): FnMetaOf<T> {
 	const def = procedureDefinition(procedure)
 	const stored = readStoredFnMeta(procedure) as StoredFnMeta | undefined
 	const route = openapiRoute(procedure)
@@ -149,7 +166,7 @@ export function readFnMeta<T extends AnyProcedure | AnyProcedureContract>(
  */
 export function withFnMeta<T extends AnyProcedure>(
 	procedure: T,
-	meta: Partial<MetaFrom<T>>
+	meta: FnMetaOf<T>['meta']
 ): T {
 	const stored = readStoredFnMeta(procedure) as StoredFnMeta | undefined
 	if (!stored)

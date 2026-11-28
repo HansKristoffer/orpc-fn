@@ -158,15 +158,6 @@ export function decorateProcedure(procedure: AnyProcedure): AnyProcedure {
 		: new DecoratedProcedure(procedure['~orpc'])
 }
 
-/**
- * oRPC 2 procedure types no longer carry meta. `fn()` adds this type-only
- * property so `readMeta(route)` stays typed; it never exists at runtime.
- */
-export type LibraryBrand<TStored> = { readonly '~orpc-fn'?: TStored }
-
-export type LibraryMeta<T> =
-	T extends LibraryBrand<infer M> ? Exclude<M, undefined> : never
-
 export type NativeErrors<T> =
 	T extends Procedure<
 		infer _I,

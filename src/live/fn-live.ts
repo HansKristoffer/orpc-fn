@@ -1,4 +1,3 @@
-import type { LibraryBrand } from '../compatibility.js'
 import type { AnySchema, ErrorMap, Schema } from '@orpc/contract'
 import {
 	type AnyProcedure,
@@ -6,7 +5,7 @@ import {
 	ORPCError
 } from '@orpc/server'
 import type { ZodType, z } from 'zod/v4'
-import type { StoredFnMeta } from '../meta.js'
+import type { FnBrand } from '../meta.js'
 import { LIVE_GAP, positiveInteger } from './lifecycle.js'
 import { snapshotKey } from './codec.js'
 import type {
@@ -178,7 +177,7 @@ export type FnLiveReturn<
 		TOutputSchema,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 	subscribe: DecoratedProcedure<
 		TDef['procedures'][TKey]['initial'],
 		TDef['procedures'][TKey]['injected'],
@@ -186,7 +185,7 @@ export type FnLiveReturn<
 		Schema<AsyncGenerator<TOutput | TEmit>, AsyncGenerator<TOutput | TEmit>>,
 		ResolvedErrorMap<TDef, TKey, TErrors>
 	> &
-		LibraryBrand<StoredFnMeta<TDef['meta'], TKey>>
+		FnBrand<TDef['meta'], TKey>
 	publish: (event: z.input<TEventSchema>) => Promise<void>
 	getSubscriptionChannelName: (params: {
 		input: z.output<TInput>
