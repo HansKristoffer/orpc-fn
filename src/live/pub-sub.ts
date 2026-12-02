@@ -1,6 +1,7 @@
 import type { Schema } from '@orpc/contract'
 import { ORPCError } from '@orpc/server'
 import type { ZodObject, ZodRawShape, ZodType, z } from 'zod/v4'
+import type { AuditInvocationHandle } from '../audit/runtime.js'
 import type { FnLogger } from '../logger.js'
 import {
 	errorAttributes,
@@ -12,6 +13,7 @@ import { isPromiseLike, onStreamEnd } from '../stream.js'
 import type {
 	BrandedProcedure,
 	FnDefinition,
+	FnRouteAudit,
 	GuardOptions,
 	GuardResolvers,
 	MaybePromise,
@@ -230,6 +232,7 @@ export type CreatePubSub<TDef extends FnDefinition> = <
 				z.output<TInputSchema>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: FnRouteAudit<TDef, z.output<TInputSchema>, NoInfer<TKey>>
 		} & /** Which `procedures` builder the subscribe route uses. */ ProcedureOption<
 			TDef,
 			TKey
@@ -306,6 +309,7 @@ export type LiveRuntimeOptions = {
 	tracing: Tracing
 	createLogger: (scope: string, span: SpanLike | undefined) => FnLogger
 	pubsub?: PubSubRuntimeOptions | undefined
+	auditOf?: (context: unknown) => AuditInvocationHandle | undefined
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1540,7 +1544,21 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				context: unknown
 				signal: AbortSignal | undefined
 			}) {
-				yield* (await channel.open({ input, context, signal })).events
+				const auditHandle = options.auditOf?.(context)
+				const sub = await channel.open({ input, context, signal })
+				try {
+					if (sub.isClosed()) {
+						auditHandle?.suppressStreamOpen()
+						return
+					}
+					if (auditHandle) {
+						await auditHandle.markStreamOpened()
+						if (sub.isClosed()) return
+					}
+					yield* sub.events
+				} finally {
+					sub.close()
+				}
 			}
 		})
 

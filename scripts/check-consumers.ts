@@ -232,6 +232,12 @@ async function checkPeers() {
 		join(fixture, 'http-smoke.mjs')
 	)
 	await run([...node, 'http-smoke.mjs'])
+	// `orpc-fn/audit` and the `orpc-fn` CLI bin need only the required peers.
+	await cp(
+		join(root, 'tests/consumers/cli-smoke.mjs'),
+		join(fixture, 'cli-smoke.mjs')
+	)
+	await run([...node, 'cli-smoke.mjs'])
 
 	// Adapters and types with every optional peer installed. @orpc/zod 2
 	// converts with zod >= 4.5; core routes accept older zod (checked above).
@@ -294,6 +300,7 @@ async function checkPeers() {
 			},
 			files: [
 				'node_modules/orpc-fn/dist/index.d.ts',
+				'node_modules/orpc-fn/dist/audit/index.d.ts',
 				'node_modules/orpc-fn/dist/fetch.d.ts',
 				'node_modules/orpc-fn/dist/live/index.d.ts',
 				'node_modules/orpc-fn/dist/live/memory.d.ts',
@@ -308,6 +315,7 @@ async function checkPeers() {
 	await install([`zod@${profile === 'minimum' ? '3.25.3' : '3.25.76'}`])
 	await run([...node, 'smoke.mjs'])
 	await run([...node, 'http-smoke.mjs'])
+	await run([...node, 'cli-smoke.mjs'])
 	const checkBundler = async (file: string) => {
 		await cp(join(root, 'tests/consumers', file), join(fixture, file))
 		await writeFile(

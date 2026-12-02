@@ -13,8 +13,9 @@ import type {
 	MergedContext,
 	Procedure
 } from '@orpc/server'
-import type { NativeErrors, OpenAPIRoute } from './compatibility.js'
+import type { AuditRecorder, RouteAuditOption } from './audit/types.js'
 import type { BoundCall } from './bound-call.js'
+import type { NativeErrors, OpenAPIRoute } from './compatibility.js'
 import type { FnLogger } from './logger.js'
 import type { SpanLike } from './otel.js'
 
@@ -108,7 +109,8 @@ export const RESERVED_OPTION_KEYS = [
 	'meta',
 	'stream',
 	'errors',
-	'guardResolvers'
+	'guardResolvers',
+	'audit'
 ] as const
 
 export type ReservedOptionKey = (typeof RESERVED_OPTION_KEYS)[number]
@@ -119,7 +121,7 @@ export type RejectKeys<T, K extends PropertyKey, TMessage extends string> = {
 }
 
 /** Params every handler receives; extras may not reuse these names. */
-type HandlerParamKey =
+export type HandlerParamKey =
 	| 'input'
 	| 'context'
 	| 'call'
@@ -129,16 +131,22 @@ type HandlerParamKey =
 	| 'errors'
 	| 'lastEventId'
 
+/** Params handlers receive when `createFn({ audit })` is configured. */
+export type AuditHandlerParamKey = HandlerParamKey | 'audit'
+
 /**
  * Handler extras must have known keys: an index signature would claim every
  * handler param. Intersected into `createFn`'s options to reject it.
  */
-export type FiniteExtras<T> = T extends unknown
+export type FiniteExtras<
+	T,
+	TReserved extends PropertyKey = HandlerParamKey
+> = T extends unknown
 	? string extends keyof T
 		? { extras: 'orpc-fn: extras need known keys, not an index signature' }
 		: number extends keyof T
 			? { extras: 'orpc-fn: extras need known keys, not an index signature' }
-			: Extract<keyof T, HandlerParamKey> extends never
+			: Extract<keyof T, TReserved> extends never
 				? unknown
 				: { extras: 'orpc-fn: extras cannot shadow handler parameters' }
 	: never
@@ -217,7 +225,22 @@ export type FnDefinition = {
 	tag: string
 	span: SpanLike
 	logger: FnLogger
+	/** Present only when `createFn({ audit })` is configured. */
+	audit?: Record<string, unknown> | undefined
 }
+
+/** Route-level `audit` option when `createFn({ audit })` is configured, else `never`. */
+export type FnRouteAudit<
+	TDef extends FnDefinition,
+	TInput,
+	TKey extends keyof TDef['procedures'] & string
+> = [TDef['audit']] extends [undefined]
+	? never
+	: RouteAuditOption<
+			TInput,
+			TDef['procedures'][TKey]['current'],
+			Exclude<TDef['audit'], undefined>
+		>
 
 export type ProcedureKey<TDef extends FnDefinition> = keyof TDef['procedures'] &
 	string
@@ -306,6 +329,18 @@ export interface BrandedProcedure<
 	readonly '~orpc-fn'?: { meta: TMeta; procedure: TKey }
 }
 
+type AuditParamOf<TDef extends FnDefinition> = [TDef['audit']] extends [
+	undefined
+]
+	? object
+	: { audit: AuditRecorder<Exclude<TDef['audit'], undefined>> }
+
+type ReservedParamKeysOf<TDef extends FnDefinition> = [TDef['audit']] extends [
+	undefined
+]
+	? HandlerParamKey
+	: AuditHandlerParamKey
+
 /** Cached per `(TDef, TKey, TErrors)` so distinct route inputs do not bust the type alias cache. */
 export type HandlerBaseParams<
 	TDef extends FnDefinition,
@@ -321,23 +356,24 @@ export type HandlerBaseParams<
 					: object
 				: object
 		>,
-		HandlerParamKey
-	> & {
-		context: TDef['procedures'][TKey]['current']
-		/** Calls another procedure with this context and signal, in a child span. */
-		call: BoundCall<TDef['procedures'][TKey]['current']>
-		/** Cancellation is inherited by nested calls; pass to interruptible I/O. */
-		signal: AbortSignal | undefined
-		/** Active OpenTelemetry span, undefined when `createFn({ otel })` is not set. */
-		span: TDef['span'] | undefined
-		logger: TDef['logger']
-		lastEventId: string | undefined
-		errors: ORPCErrorConstructorMap<
-			[TErrors] extends [never]
-				? TDef['procedures'][TKey]['errors']
-				: ResolvedErrorMap<TDef, TKey, TErrors>
-		>
-	}
+		ReservedParamKeysOf<TDef>
+	> &
+		AuditParamOf<TDef> & {
+			context: TDef['procedures'][TKey]['current']
+			/** Calls another procedure with this context and signal, in a child span. */
+			call: BoundCall<TDef['procedures'][TKey]['current']>
+			/** Cancellation is inherited by nested calls; pass to interruptible I/O. */
+			signal: AbortSignal | undefined
+			/** Active OpenTelemetry span, undefined when `createFn({ otel })` is not set. */
+			span: TDef['span'] | undefined
+			logger: TDef['logger']
+			lastEventId: string | undefined
+			errors: ORPCErrorConstructorMap<
+				[TErrors] extends [never]
+					? TDef['procedures'][TKey]['errors']
+					: ResolvedErrorMap<TDef, TKey, TErrors>
+			>
+		}
 >
 
 export type HandlerParams<
@@ -389,6 +425,7 @@ export type FnRouteOptions<
 		TInput,
 		TDef['procedures'][TKey]['current']
 	>
+	audit?: FnRouteAudit<TDef, TInput, TKey>
 }
 
 /**
@@ -453,6 +490,13 @@ export interface Fn<TDef extends FnDefinition> {
 				InferSchemaOutput<TInput>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: [TDef['audit']] extends [undefined]
+				? never
+				: RouteAuditOption<
+						InferSchemaOutput<TInput>,
+						TDef['procedures'][NoInfer<TKey>]['current'],
+						Exclude<TDef['audit'], undefined>
+					>
 			// The output schema parses what the handler returns: its input type.
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
@@ -488,6 +532,13 @@ export interface Fn<TDef extends FnDefinition> {
 				InferSchemaOutput<TInput>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: [TDef['audit']] extends [undefined]
+				? never
+				: RouteAuditOption<
+						InferSchemaOutput<TInput>,
+						TDef['procedures'][NoInfer<TKey>]['current'],
+						Exclude<TDef['audit'], undefined>
+					>
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
 					input: InferSchemaOutput<TInput>
@@ -521,6 +572,13 @@ export interface Fn<TDef extends FnDefinition> {
 				unknown,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: [TDef['audit']] extends [undefined]
+				? never
+				: RouteAuditOption<
+						unknown,
+						TDef['procedures'][NoInfer<TKey>]['current'],
+						Exclude<TDef['audit'], undefined>
+					>
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
 					input: unknown
@@ -554,6 +612,13 @@ export interface Fn<TDef extends FnDefinition> {
 				unknown,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: [TDef['audit']] extends [undefined]
+				? never
+				: RouteAuditOption<
+						unknown,
+						TDef['procedures'][NoInfer<TKey>]['current'],
+						Exclude<TDef['audit'], undefined>
+					>
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
 					input: unknown
@@ -590,6 +655,13 @@ export interface Fn<TDef extends FnDefinition> {
 				InputOf<TInput>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: [TDef['audit']] extends [undefined]
+				? never
+				: RouteAuditOption<
+						InputOf<TInput>,
+						TDef['procedures'][NoInfer<TKey>]['current'],
+						Exclude<TDef['audit'], undefined>
+					>
 			// The output schema parses what the handler returns: its input type.
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
@@ -655,8 +727,11 @@ export type CompletedHookEvent<
  * top-level conditional over the whole map broke inference when zero-argument
  * and context-reading functions were mixed.
  */
-export type ScopedExtrasGuard<T> = (string extends keyof T
+export type ScopedExtrasGuard<
+	T,
+	TReserved extends PropertyKey = HandlerParamKey
+> = (string extends keyof T
 	? { 'orpc-fn: scoped extras need finite keys': never }
 	: number extends keyof T
 		? { 'orpc-fn: scoped extras need finite keys': never }
-		: unknown) & { [K in HandlerParamKey]?: never }
+		: unknown) & { [K in TReserved]?: never }

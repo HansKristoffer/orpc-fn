@@ -87,6 +87,41 @@ export const router = createRouter({
 	health: { ping },
 	legacy: { read: legacy }
 })
+
+export const auditedFactory = createFn({
+	procedures: { public: base, authed },
+	default: 'authed',
+	audit: {
+		metadata: defineMeta<{ ticket?: string }>(),
+		sink: () => {},
+		onError: () => {},
+		resolveActor: ({ contextReady, context }) =>
+			contextReady && 'uid' in context
+				? { id: context.uid, type: 'user' }
+				: undefined
+	}
+})
+
+export const auditedDelete = auditedFactory.fn({
+	name: 'cats.delete',
+	input: z.object({ id: z.string() }),
+	audit: {
+		action: 'cats.deleted',
+		target: ({ input }) => ({ type: 'cat', id: input.id }),
+		metadata: { ticket: 'T-1' }
+	},
+	handler: async ({ input, audit }) => {
+		audit.reason('cleanup')
+		return { deletedId: input.id }
+	}
+})
+
+export const auditedRouter = createRouter({
+	cats: {
+		delete: auditedDelete
+	}
+})
+export type AuditedRouter = typeof auditedRouter
 export type AppRouter = typeof router
 
 export const createMeta = readMeta(create)

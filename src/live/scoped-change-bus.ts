@@ -2,6 +2,7 @@ import { type ZodType, z } from 'zod/v4'
 import type {
 	AnyFnContext,
 	FnDefinition,
+	FnRouteAudit,
 	GuardOptions,
 	MaybePromise,
 	ProcedureOption
@@ -105,6 +106,7 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 						signal: AbortSignal | undefined
 					}) => MaybePromise<GuardOptions<TDef['guards']>[K]>
 				}
+				audit?: FnRouteAudit<TDef, z.output<TInputSchema>, NoInfer<TKey>>
 			}
 	): ScopedChangeBus<TDef, TInputSchema, TEventSchema, TKey, TScopeEvent> => {
 		const { prefix, ...pubsubOptions } = options

@@ -1,9 +1,16 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
 
 const cli = new URL('./cli.ts', import.meta.url).pathname
 const fixture = new URL('../tests/fixture.ts', import.meta.url).pathname
+const coreIndex = new URL('./index.ts', import.meta.url).pathname
 
 function run(cwd: string, ...args: string[]) {
 	const result = Bun.spawnSync(['bun', cli, ...args], { cwd })
@@ -14,7 +21,7 @@ function run(cwd: string, ...args: string[]) {
 	}
 }
 
-test('help lists the stream-manifest command and its options', () => {
+test('help lists the manifest commands and their options', () => {
 	expect(run('.', '--help')).toEqual({
 		code: 0,
 		stdout: `orpc-fn
@@ -23,6 +30,7 @@ Usage: orpc-fn <command> [options]
 
 Commands:
   stream-manifest        Generate the stream manifest for createRpcLink({ streamPaths })
+  audit-manifest         Generate the audit coverage manifest for a router
   completion <bash|zsh>  Print a shell completion script
 
 Options:
@@ -55,12 +63,42 @@ Options:
 `,
 		stderr: ''
 	})
+	expect(run('.', 'audit-manifest', '--help')).toEqual({
+		code: 0,
+		stdout: `Usage: orpc-fn audit-manifest <module> [options]
+
+Generate the audit coverage manifest for a router
+
+Imports the router (export "default" unless #export is given) and writes every
+procedure's audit classification (enabled, disabled, or unset) as deterministic
+JSON. The file is only written when its content changes. --check writes nothing
+and exits 1 when the file is missing or stale. Importing the router runs its
+module code; run TypeScript routers with a runtime that loads .ts (bun, tsx,
+node >= 22.18).
+
+Arguments:
+  <module>  Router module, with #export for a named export
+
+Options:
+  --out <string>  JSON manifest path to write
+  --check         Exit 1 when the file is missing or stale
+  -h, --help      Show help
+`,
+		stderr: ''
+	})
 	expect(run('.').code).toBe(2)
 	expect(run('.', 'stream-manifest', 'router.ts')).toEqual({
 		code: 2,
 		stdout: '',
 		stderr: `--out: Invalid input: expected string, received undefined
 Run "orpc-fn stream-manifest --help" for usage.
+`
+	})
+	expect(run('.', 'audit-manifest', 'router.ts')).toEqual({
+		code: 2,
+		stdout: '',
+		stderr: `--out: Invalid input: expected string, received undefined
+Run "orpc-fn audit-manifest --help" for usage.
 `
 	})
 })
@@ -144,6 +182,182 @@ export const streamPaths: readonly (readonly string[])[] = [
 			code: 2,
 			stdout: '',
 			stderr: 'orpc-fn: router.ts has no router export "missing"\n'
+		})
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit-manifest writes deterministic sorted JSON, resolves lazy routers and checks staleness', () => {
+	const dir = mkdtempSync(new URL('../.cli-audit-', import.meta.url).pathname)
+	try {
+		writeFileSync(
+			join(dir, 'router.ts'),
+			`import { os } from '@orpc/server'
+import { z } from 'zod'
+import { createFn } from ${JSON.stringify(coreIndex)}
+const { fn } = createFn({
+	procedures: { public: os.$context<{}>() },
+	default: 'public',
+	guards: { role: (_v: string) => true },
+	audit: {
+		sink: () => {},
+		onError: () => {},
+		resolveActor: () => ({ id: 'system', type: 'system' })
+	}
+})
+const remove = fn({
+	name: 'user.delete',
+	method: 'DELETE',
+	role: 'admin',
+	tags: ['users'],
+	input: z.object({ id: z.string() }),
+	audit: { action: 'user.deleted', onFailure: 'closed', captureInput: true },
+	handler: () => ({ ok: true })
+})
+const health = fn({
+	name: 'health.check',
+	method: 'GET',
+	audit: { enabled: false, reason: 'public liveness probe' },
+	handler: () => 'ok'
+})
+const misc = fn({
+	name: 'misc.ping',
+	handler: () => 'pong'
+})
+export const appRouter = {
+	z: { misc },
+	lazyUsers: os.lazy(async () => ({ default: { remove } })),
+	a: { health }
+}
+export default appRouter
+setInterval(() => {}, 1000)
+`
+		)
+
+		// --check on a missing file exits 1 and writes nothing.
+		const missing = run(
+			dir,
+			'audit-manifest',
+			'router.ts#appRouter',
+			'--out',
+			'audit-manifest.json',
+			'--check'
+		)
+		expect(missing.code).toBe(1)
+		expect(missing.stderr).toBe(
+			'orpc-fn: audit-manifest.json is stale; rerun without --check to update it\n'
+		)
+		expect(existsSync(join(dir, 'audit-manifest.json'))).toBe(false)
+
+		// Write manifest from named export (including lazy router).
+		expect(
+			run(
+				dir,
+				'audit-manifest',
+				'router.ts#appRouter',
+				'--out',
+				'audit-manifest.json'
+			)
+		).toEqual({
+			code: 0,
+			stdout: 'orpc-fn: wrote audit-manifest.json\n',
+			stderr: ''
+		})
+
+		const written = JSON.parse(
+			readFileSync(join(dir, 'audit-manifest.json'), 'utf8')
+		)
+		expect(written).toEqual([
+			{
+				path: ['a', 'health'],
+				name: 'health.check',
+				procedure: 'public',
+				method: 'GET',
+				stream: false,
+				tags: [],
+				guards: [],
+				dynamicGuards: [],
+				audit: {
+					mode: 'disabled',
+					reason: 'public liveness probe'
+				}
+			},
+			{
+				path: ['lazyUsers', 'remove'],
+				name: 'user.delete',
+				procedure: 'public',
+				method: 'DELETE',
+				stream: false,
+				tags: ['users'],
+				guards: ['role'],
+				dynamicGuards: [],
+				audit: {
+					mode: 'enabled',
+					action: 'user.deleted',
+					onFailure: 'closed',
+					captureInput: true
+				}
+			},
+			{
+				path: ['z', 'misc'],
+				name: 'misc.ping',
+				procedure: 'public',
+				stream: false,
+				tags: [],
+				guards: [],
+				dynamicGuards: [],
+				audit: {
+					mode: 'unset'
+				}
+			}
+		])
+
+		// --check passes when up-to-date (default export works too).
+		expect(
+			run(
+				dir,
+				'audit-manifest',
+				'router.ts',
+				'--out',
+				'audit-manifest.json',
+				'--check'
+			)
+		).toEqual({ code: 0, stdout: '', stderr: '' })
+
+		// Re-running without --check when unchanged writes nothing.
+		expect(
+			run(
+				dir,
+				'audit-manifest',
+				'router.ts#appRouter',
+				'--out',
+				'audit-manifest.json'
+			)
+		).toEqual({ code: 0, stdout: '', stderr: '' })
+
+		// --check fails when stale and does not overwrite the file.
+		writeFileSync(join(dir, 'audit-manifest.json'), 'stale')
+		const stale = run(
+			dir,
+			'audit-manifest',
+			'router.ts#appRouter',
+			'--out',
+			'audit-manifest.json',
+			'--check'
+		)
+		expect(stale.code).toBe(1)
+		expect(stale.stderr).toBe(
+			'orpc-fn: audit-manifest.json is stale; rerun without --check to update it\n'
+		)
+		expect(readFileSync(join(dir, 'audit-manifest.json'), 'utf8')).toBe('stale')
+
+		expect(
+			run(dir, 'audit-manifest', 'router.ts#nope', '--out', 'x.json')
+		).toEqual({
+			code: 2,
+			stdout: '',
+			stderr: 'orpc-fn: router.ts has no router export "nope"\n'
 		})
 	} finally {
 		rmSync(dir, { recursive: true, force: true })

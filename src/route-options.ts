@@ -40,6 +40,7 @@ export function normalizeRoute(
 		stream,
 		errors,
 		guardResolvers = {},
+		audit,
 		...rest
 	} = options
 	if (typeof name !== 'string' || !name || typeof handler !== 'function')
@@ -123,6 +124,7 @@ export function normalizeRoute(
 		stream: stream === true || iterator,
 		errors: errors as ErrorMap | undefined,
 		guardResolvers: activeResolvers,
+		audit,
 		route,
 		guardChecks
 	}

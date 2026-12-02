@@ -148,7 +148,8 @@ export function createNodeHandler<R extends AnyRouter>(
 					options,
 					req,
 					toWebHeaders(req.headers),
-					queueMs(req)
+					queueMs(req),
+					req.socket?.remoteAddress
 				)
 				if (context instanceof Response)
 					return await sendWebResponse(res, context)

@@ -4,6 +4,7 @@ import {
 	ORPCError,
 	call
 } from '@orpc/server'
+import { withAuditChannel } from '../audit/bridge.js'
 import { isObjectJsonSchema } from '../json-schema.js'
 import { listTools, type McpTool, type ProcedureFilter } from '../mcp.js'
 import { type ToolErrorOptions, toolErrorText } from '../tool-errors.js'
@@ -156,8 +157,9 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 					})
 				}
 				const context = await options.context({ name: tool.name, signal })
+				const callContext = withAuditChannel(tool.procedure, context, 'mcp')
 				const result = await call(tool.procedure, validation?.value, {
-					context,
+					context: callContext,
 					signal
 				})
 				return await (options.formatResult ?? formatMcpResult)(result, tool)

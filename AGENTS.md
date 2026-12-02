@@ -16,7 +16,7 @@ Keep the model minimal; wait until a consumer needs an addition. If a rule here 
 
 - **oRPC internals:** Route all runtime access to `~orpc` through `src/compatibility.ts`.
 - **Procedure state:** Stored under the single `'orpc-fn'` key in oRPC procedure meta so it survives `os.router()` rebuilding.
-- **Execution pipeline:** Middleware runs guards, injects extras and bound `call`, opens spans, and logs one `fn.completed` line after oRPC validation settles. Logging and hooks must never change a call's outcome. Route `name` is both span name and OpenAPI `operationId`.
+- **Execution pipeline:** Middleware runs guards, injects extras and bound `call`, opens spans, and logs one `fn.completed` line after oRPC validation settles. Operational logging and completion hooks must never change a call's outcome (opt-in audit logging with `onFailure: 'closed'` or `audit.flush(txSink)` is the deliberate exception; see [docs/decisions.md](docs/decisions.md)). Route `name` is both span name and OpenAPI `operationId`.
 - **Live queries:** `fnLive` subscribes before loading its first snapshot, then reruns or reduces on events.
 - **Releases:** Release Please owns `version` and `CHANGELOG.md` from PR titles; never edit them by hand. Keep `NPM_TOKEN`, `NODE_AUTH_TOKEN`, and `registry-url` out of `release.yml` (they break OIDC trusted publishing). Read [docs/releasing.md](docs/releasing.md) before changing release config or publishing.
 
@@ -24,7 +24,7 @@ Keep the model minimal; wait until a consumer needs an addition. If a rule here 
 
 Before finishing, walk every surface below and state which applied:
 
-- **Route kinds:** `fn`, `fnLive` (including patch mode), `createPubSub` subscriptions, and plain streams share one execution policy (guards, extras, meta, completion).
+- **Route kinds:** `fn`, `fnLive` (including patch mode), `createPubSub` subscriptions, `defineScopedChangeBus`, and plain streams share one execution policy (guards, extras, meta, audit, completion).
 - **Subpaths:** Check every export in `package.json#exports` and the `orpc-fn` bin; adapter-shaped changes require an explicit decision per adapter (even "not supported").
 - **Transports:** Memory, Bun Redis, and ioredis implement one `PubSubTransport` contract; update all three together.
 - **Types and runtime:** Mirror type-level rules with runtime checks (for JS callers and spread options) and vice versa.

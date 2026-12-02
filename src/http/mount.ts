@@ -11,7 +11,6 @@ import {
 	type AnyProcedure,
 	type AnyRouter,
 	type Context,
-	COMMON_ERROR_STATUS_MAP,
 	type InferRouterInitialContext,
 	ORPCError,
 	onError as orpcOnError
@@ -28,6 +27,12 @@ import type {
 	StandardHandlerPlugin,
 	StandardHandlerRoutingInterceptorOptions
 } from '@orpc/server/standard'
+import {
+	AUDIT_CALL_META,
+	type AuditCallMeta,
+	isAuditEnabled
+} from '../audit/bridge.js'
+import { COMMON_ERROR_STATUSES } from '../compatibility.js'
 import {
 	errorStatusOf,
 	isExpectedWithStatusMap
@@ -382,6 +387,10 @@ const MOUNT_REQUEST = Symbol('orpc-fn.mountRequest')
 type MountRequest = {
 	started: number
 	timing: RequestTiming
+	headers: Headers
+	remoteAddress?: string
+	/** Lazily allocated once per HTTP request when an audited procedure reads it. */
+	correlationId?: string
 	/** Set when the body exceeded `maxBodySize` (see {@link bodyLimitPlugin}). */
 	bodyTooLarge?: boolean
 	/** Set when a JSON body is guaranteed below `MIN_COMPRESS_BYTES`. */
@@ -409,7 +418,8 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 	options: Pick<MountOptions<R, Arg, never>, 'context' | 'normalizeHeaders'>,
 	request: Arg,
 	rawHeaders: Headers,
-	queueMs: number | undefined
+	queueMs: number | undefined,
+	remoteAddress?: string
 ): Promise<InferRouterInitialContext<R> | Response> {
 	const timing: RequestTiming = {}
 	if (queueMs !== undefined) timing.queue_ms = Math.round(queueMs * 100) / 100
@@ -423,7 +433,12 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 		calls: 0,
 		running: newOverlap()
 	}
-	const mountRequest: MountRequest = { started, timing }
+	const mountRequest: MountRequest = {
+		started,
+		timing,
+		headers,
+		...(remoteAddress !== undefined ? { remoteAddress } : {})
+	}
 	if (!options.context) {
 		return {
 			headers,
@@ -804,7 +819,10 @@ export function createMounts<R extends AnyRouter, H>(
 	}
 
 	// A fresh object per handler: oRPC's handlers add to the arrays they get.
-	const handlerOptions = (extra: Plugin<T>[] = []): HandlerOptions<T> => {
+	const handlerOptions = (
+		channel: 'rpc' | 'openapi',
+		extra: Plugin<T>[] = []
+	): HandlerOptions<T> => {
 		const plugins: Plugin<T>[] = [
 			...extra,
 			mountPlugin<T>(serverTiming, statusMap)
@@ -819,12 +837,43 @@ export function createMounts<R extends AnyRouter, H>(
 			!extra.some((plugin) => plugin.name === '~request-limit')
 		)
 			plugins.push(bodyLimitPlugin<T>(maxBodySize))
+		const auditInterceptor: NonNullable<
+			StandardHandlerOptions<T>['interceptors']
+		>[number] = (interceptor) => {
+			const { next, context, procedure, request } = interceptor
+			if (!isAuditEnabled(procedure)) return next()
+			const mountReq = mountRequestOf(context)
+			const callMeta: AuditCallMeta = {
+				channel,
+				getCorrelationId: () => {
+					if (!mountReq) return globalThis.crypto.randomUUID()
+					mountReq.correlationId ??=
+						mountReq.headers.get('x-request-id') ||
+						globalThis.crypto.randomUUID()
+					return mountReq.correlationId
+				},
+				request: {
+					...(mountReq?.headers ? { headers: mountReq.headers } : {}),
+					method: request.method,
+					path: pathnameOf(request.url),
+					...(mountReq?.remoteAddress !== undefined
+						? { remoteAddress: mountReq.remoteAddress }
+						: {})
+				}
+			}
+			return next({
+				...interceptor,
+				context: { ...context, [AUDIT_CALL_META]: callMeta }
+			})
+		}
 		return {
 			plugins,
-			interceptors: options.onError ? [orpcOnError(report)] : [],
+			interceptors: options.onError
+				? [orpcOnError(report), auditInterceptor]
+				: [auditInterceptor],
 			// oRPC replaces its common map with a given one, so it is merged in.
 			...(statusMap
-				? { errorStatusMap: { ...COMMON_ERROR_STATUS_MAP, ...statusMap } }
+				? { errorStatusMap: { ...COMMON_ERROR_STATUSES, ...statusMap } }
 				: {}),
 			// Keep-alive under proxy idle timers (~30s); oRPC 2's default is 15s too.
 			eventStream: {
@@ -845,7 +894,7 @@ export function createMounts<R extends AnyRouter, H>(
 					maxSize: batch === true ? 25 : batch.maxSize
 				})
 			)
-		const handler = runtime.rpc(router, handlerOptions(extra))
+		const handler = runtime.rpc(router, handlerOptions('rpc', extra))
 		mounts.push({
 			prefix: options.rpcPrefix,
 			matches: prefixMatcher(options.rpcPrefix),
@@ -863,7 +912,7 @@ export function createMounts<R extends AnyRouter, H>(
 					router,
 					openapi,
 					pages,
-					handlerOptions(openapi.plugins),
+					handlerOptions('openapi', openapi.plugins),
 					runtime.openapi
 				).catch((error) => {
 					// A missing peer fails this request; the next one tries again.

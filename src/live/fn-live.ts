@@ -6,11 +6,13 @@ import type {
 } from '@orpc/contract'
 import { type AnyProcedure, ORPCError } from '@orpc/server'
 import type { ZodType, z } from 'zod/v4'
+import { type AuditInvocationHandle, isRecord } from '../audit/runtime.js'
 import { isPromiseLike } from '../stream.js'
 import type {
 	BrandedProcedure,
 	FnContext,
 	FnDefinition,
+	FnRouteAudit,
 	FnRouteBase,
 	GuardResolvers,
 	HandlerBaseParams,
@@ -129,6 +131,8 @@ export type FnLiveConfig<
 		overflowMarker?: (input: TInput) => z.output<TEventSchema> | null
 		summary?: string
 		description?: string
+		/** Override the `subscribe` route's audit option (defaults to inheriting the route's `audit`). */
+		audit?: FnRouteAudit<TDef, TInput, TKey>
 	} & (
 		| { transformerFn?: undefined }
 		| {
@@ -225,6 +229,7 @@ export interface FnLive<TDef extends FnDefinition> {
 				z.output<TInput>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: FnRouteAudit<TDef, z.output<TInput>, NoInfer<TKey>>
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
 					input: z.output<TInput>
@@ -270,6 +275,7 @@ export interface FnLive<TDef extends FnDefinition> {
 				z.output<TInput>,
 				TDef['procedures'][NoInfer<TKey>]['current']
 			>
+			audit?: FnRouteAudit<TDef, z.output<TInput>, NoInfer<TKey>>
 			handler: (
 				params: HandlerBaseParams<TDef, NoInfer<TKey>, TErrors> & {
 					input: z.output<TInput>
@@ -464,6 +470,7 @@ type RuntimeLiveConfig = Omit<ChannelOptions, 'name'> & {
 	skipUnchanged?: boolean
 	summary?: string
 	description?: string
+	audit?: unknown
 }
 
 /** @internal Runs a route's guards for one call; throws when one refuses. */
@@ -484,8 +491,9 @@ export function createFnLive(runtime: {
 	isGuard: (option: string) => boolean
 	/** The guards `fn` built for a procedure, if it has any. */
 	guardsOf: (procedure: AnyProcedure) => GuardRunner | undefined
+	auditOf?: (context: unknown) => AuditInvocationHandle | undefined
 }) {
-	const { fn, createChannel, isGuard, guardsOf } = runtime
+	const { fn, createChannel, isGuard, guardsOf, auditOf } = runtime
 
 	return (
 		options: {
@@ -572,11 +580,30 @@ export function createFnLive(runtime: {
 		const guardOptions = Object.fromEntries(
 			Object.entries(routeConfig).filter(([option]) => isGuard(option))
 		)
+		const resolveSubscribeAudit = () => {
+			if (live.audit !== undefined) return live.audit
+			const inherited = routeConfig.audit
+			if (inherited === undefined || typeof inherited === 'boolean')
+				return inherited
+			if (isRecord(inherited)) {
+				if (inherited.enabled === false) return inherited
+				return {
+					...inherited,
+					action:
+						typeof inherited.action === 'string' && inherited.action
+							? `${inherited.action}.live`
+							: liveName
+				}
+			}
+			return inherited
+		}
+		const subscribeAudit = resolveSubscribeAudit()
 		const subscribe = fn({
 			...guardOptions,
 			guardResolvers: routeConfig.guardResolvers,
 			errors: routeConfig.errors,
 			meta: routeConfig.meta,
+			...(subscribeAudit !== undefined ? { audit: subscribeAudit } : {}),
 			stream: true,
 			procedure: routeConfig.procedure,
 			tags: routeConfig.tags,
@@ -586,6 +613,7 @@ export function createFnLive(runtime: {
 			summary: liveSummary,
 			description: liveDescription,
 			handler: async function* (params: RuntimeParams) {
+				const auditHandle = auditOf?.(params.context)
 				// Authorize and subscribe before the snapshot: a refused subscriber
 				// gets nothing, and events published while it loads are queued.
 				const subscription = await channel.open({
@@ -595,7 +623,10 @@ export function createFnLive(runtime: {
 					recoverGaps: true
 				})
 				try {
-					if (subscription.isClosed()) return
+					if (subscription.isClosed()) {
+						auditHandle?.suppressStreamOpen()
+						return
+					}
 					let initial: unknown
 					try {
 						initial = await runSnapshot(params)
@@ -603,8 +634,19 @@ export function createFnLive(runtime: {
 						// `fn.completed` logs it, at the level `isExpectedError` picks.
 						throw toSnapshotError(err, liveName)
 					}
+					if (subscription.isClosed()) {
+						auditHandle?.suppressStreamOpen()
+						return
+					}
+					if (auditHandle) {
+						await auditHandle.markStreamOpened()
+						if (subscription.isClosed()) return
+					}
 
-					const rerun = () => runSnapshot(params)
+					const rerunParams = auditHandle
+						? { ...params, audit: auditHandle.detachedRecorder }
+						: params
+					const rerun = () => runSnapshot(rerunParams)
 					const hasReauthorize =
 						live.reauthorize !== undefined && live.reauthorize !== true
 					const needsAuthorize =

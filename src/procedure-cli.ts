@@ -12,6 +12,7 @@ import {
 	defineCommand
 } from 'hanzio/cli'
 import { z } from 'zod/v4'
+import { withAuditChannel } from './audit/bridge.js'
 import { procedureDefinition, soleSchema } from './compatibility.js'
 import { isExpectedClientError } from './expected-client-error.js'
 import { type FnMeta, readFnMeta } from './meta.js'
@@ -122,10 +123,11 @@ function toCommand<C, R extends AnyRouter>(
 				? await options.context(ctx.context, meta)
 				: ctx.context
 			try {
+				const callContext = withAuditChannel(procedure, context, 'cli')
 				// The flags were validated against this schema; the procedure parses
 				// them again, like any nested call with a parsed value.
 				return await call(procedure, input ? parsed : undefined, {
-					context: context as Record<never, never>
+					context: callContext as Record<never, never>
 				})
 			} catch (error) {
 				// A refusal the caller drives (auth, permission, not found, expected

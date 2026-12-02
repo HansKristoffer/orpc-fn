@@ -9,6 +9,18 @@ import {
 	DecoratedProcedure,
 	type Procedure
 } from '@orpc/server'
+import * as orpcServer from '@orpc/server'
+
+/**
+ * Default HTTP status map for common oRPC error codes.
+ * `@orpc/server` renamed `COMMON_ERROR_STATUS_MAP` (2.0.0-beta.53) to
+ * `COMMON_ERROR_STATUSES` (2.0.0-beta.54); read whichever the installed copy exports.
+ */
+export const COMMON_ERROR_STATUSES: Readonly<Record<string, number>> = ((
+	orpcServer as Record<string, unknown>
+).COMMON_ERROR_STATUSES ??
+	(orpcServer as Record<string, unknown>).COMMON_ERROR_STATUS_MAP ??
+	{}) as Readonly<Record<string, number>>
 
 /** All runtime access to oRPC's implementation namespace is audited here. */
 export type ProcedureDefinition = {
