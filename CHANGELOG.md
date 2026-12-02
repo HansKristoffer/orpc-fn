@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.15.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.14.2...v0.15.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* add opt-in audit logging, orpc-fn/audit helpers, and audit-manifest CLI ([#51](https://github.com/HansKristoffer/orpc-fn/issues/51))
+
+### Features
+
+* add opt-in audit logging, orpc-fn/audit helpers, and audit-manifest CLI ([#51](https://github.com/HansKristoffer/orpc-fn/issues/51)) ([6eb9f2d](https://github.com/HansKristoffer/orpc-fn/commit/6eb9f2d6f4e5cbe3d0dfe4e2cce9e1c1ce65df33))
+
 ## [0.14.2](https://github.com/HansKristoffer/orpc-fn/compare/v0.14.1...v0.14.2) (2026-11-28)
 
 
