@@ -11,7 +11,6 @@ import {
 	type AnyProcedure,
 	type AnyRouter,
 	type Context,
-	COMMON_ERROR_STATUS_MAP,
 	type InferRouterInitialContext,
 	ORPCError,
 	onError as orpcOnError
@@ -33,6 +32,7 @@ import {
 	type AuditCallMeta,
 	isAuditEnabled
 } from '../audit/bridge.js'
+import { COMMON_ERROR_STATUSES } from '../compatibility.js'
 import {
 	errorStatusOf,
 	isExpectedWithStatusMap
@@ -873,7 +873,7 @@ export function createMounts<R extends AnyRouter, H>(
 				: [auditInterceptor],
 			// oRPC replaces its common map with a given one, so it is merged in.
 			...(statusMap
-				? { errorStatusMap: { ...COMMON_ERROR_STATUS_MAP, ...statusMap } }
+				? { errorStatusMap: { ...COMMON_ERROR_STATUSES, ...statusMap } }
 				: {}),
 			// Keep-alive under proxy idle timers (~30s); oRPC 2's default is 15s too.
 			eventStream: {

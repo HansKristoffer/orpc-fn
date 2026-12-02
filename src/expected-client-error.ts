@@ -1,4 +1,5 @@
-import { COMMON_ERROR_STATUS_MAP, ORPCError } from '@orpc/server'
+import { ORPCError } from '@orpc/server'
+import { COMMON_ERROR_STATUSES } from './compatibility.js'
 
 // ponytail: one set per package copy; apps with two installed copies of
 // orpc-fn must still pass isExpectedError to mountOrpc and the tool adapters.
@@ -14,7 +15,7 @@ function ownStatus(
 function statusOf(code: string, statusMap?: Record<string, number>): number {
 	return (
 		ownStatus(statusMap, code) ??
-		ownStatus(COMMON_ERROR_STATUS_MAP as Record<string, number>, code) ??
+		ownStatus(COMMON_ERROR_STATUSES as Record<string, number>, code) ??
 		400
 	)
 }
