@@ -10,9 +10,12 @@ import {
 import {
 	createFn,
 	errorStatusOf,
+	type Fn,
 	type FnBrand,
+	type FnDefinition,
 	type FnLogger,
 	type FnMetaOf,
+	type FnRouteOptions,
 	readFnMeta,
 	isExpectedClientError
 } from 'orpc-fn'
@@ -1335,3 +1338,223 @@ export type ExplicitQueryTypes = [
 	Assert<Equal<ExplicitHooks[0]['data']['value'], MaybeDelivery | undefined>>,
 	Assert<Equal<ExplicitHooks[1]['data']['value'], JsonDelivery | undefined>>
 ]
+
+// ── Audit type contracts (Slices 1 & 3) ─────────────────────────────────────
+const auditBase = os.$context<{ user?: { id: string }; headers?: Headers }>()
+const auditAuthed = auditBase.use(({ context, next }) => {
+	if (!context.user) throw new Error('unauth')
+	return next({ context: { user: context.user } })
+})
+
+// Without `createFn({ audit })`: `extras: () => ({ audit })` stays valid and
+// route `audit` option is rejected.
+const legacyAuditExtraFactory = createFn({
+	procedures: { public: auditBase },
+	default: 'public',
+	extras: () => ({ audit: { log: (msg: string) => msg } })
+})
+export const legacyAuditExtraRoute = legacyAuditExtraFactory.fn({
+	name: 'legacy.auditExtra',
+	handler: ({ audit }) => audit.log('ok')
+})
+export const disallowAuditWithoutFactoryConfig = legacyAuditExtraFactory.fn({
+	name: 'legacy.disallowAudit',
+	// @ts-expect-error audit option is disallowed when createFn({ audit }) is omitted
+	audit: true,
+	handler: () => 'ok'
+})
+
+// With `createFn({ audit })`: typed metadata, recorder injection, route `audit`
+// before and after `handler` preserving inferred output types, and `audit` extra rejected.
+const auditedConsumerFactory = createFn({
+	procedures: { public: auditBase, authed: auditAuthed },
+	default: 'authed',
+	audit: {
+		metadata: defineMeta<{ ticketId?: string; severity?: 'low' | 'high' }>(),
+		sink: (events) => {
+			const ticket: string | undefined = events[0]?.metadata?.ticketId
+			void ticket
+		},
+		onError: (_err, { phase }) => {
+			const p:
+				| 'resolve'
+				| 'redact'
+				| 'beforeEmit'
+				| 'sink'
+				| 'flush'
+				| 'shutdown' = phase
+			void p
+		},
+		resolveActor: (params) => {
+			if (params.contextReady && params.procedure === 'authed') {
+				return { id: params.context.user.id, type: 'user' }
+			}
+			return undefined
+		}
+	}
+})
+
+// Audit BEFORE handler (inferred output + explicit output).
+const auditBeforeInferred = auditedConsumerFactory.fn({
+	name: 'audit.beforeInferred',
+	input: z.object({ id: z.string() }),
+	audit: {
+		action: 'item.updated',
+		target: ({ input, context }) => ({
+			type: 'item',
+			id: `${context.user.id}:${input.id}`
+		}),
+		metadata: { ticketId: 'SEC-1', severity: 'high' }
+	},
+	handler: ({ input, audit }) => {
+		audit.reason('ok')
+		audit.metadata({ severity: 'low' })
+		return { id: input.id, count: 42 as const }
+	}
+})
+
+// Audit AFTER handler (inferred output + explicit output).
+const auditAfterExplicit = auditedConsumerFactory.fn({
+	name: 'audit.afterExplicit',
+	input: z.object({ id: z.string() }),
+	output: z.object({ ok: z.boolean() }),
+	handler: ({ audit }) => {
+		audit.target({ type: 'item', id: '1' })
+		return { ok: true }
+	},
+	audit: {
+		captureInput: true,
+		metadata: ({ input }) => ({ ticketId: input.id })
+	}
+})
+
+const auditBeforeNoInput = auditedConsumerFactory.fn({
+	name: 'audit.beforeNoInput',
+	audit: true,
+	handler: () => ({ pong: true as const })
+})
+
+const auditedConsumerClient: RouterClient<{
+	beforeInferred: typeof auditBeforeInferred
+	afterExplicit: typeof auditAfterExplicit
+	beforeNoInput: typeof auditBeforeNoInput
+}> = createORPCClient(
+	createRpcLink({ origin: 'http://localhost', url: '/rpc' })
+)
+
+export type AuditClientOutputChecks = [
+	Assert<
+		Equal<
+			Awaited<ReturnType<typeof auditedConsumerClient.beforeInferred>>,
+			{ id: string; count: 42 }
+		>
+	>,
+	Assert<
+		Equal<
+			Awaited<ReturnType<typeof auditedConsumerClient.afterExplicit>>,
+			{ ok: boolean }
+		>
+	>,
+	Assert<
+		Equal<
+			Awaited<ReturnType<typeof auditedConsumerClient.beforeNoInput>>,
+			{ pong: true }
+		>
+	>
+]
+
+// `FnRouteOptions` includes typed `audit` option.
+type AuditedFactoryDef = typeof auditedConsumerFactory extends {
+	fn: Fn<infer D extends FnDefinition>
+}
+	? D
+	: never
+export const auditRouteOptionsCheck: FnRouteOptions<
+	AuditedFactoryDef,
+	'authed',
+	{ id: string }
+> = {
+	name: 'route.opt',
+	audit: {
+		target: ({ input, context }) => ({
+			type: 'x',
+			id: `${input.id}:${context.user.id}`
+		}),
+		metadata: { severity: 'low' }
+	}
+}
+
+// Reject `extras` shadowing `audit` when `createFn({ audit })` is configured.
+createFn({
+	procedures: { public: auditBase },
+	default: 'public',
+	// @ts-expect-error extras cannot shadow `audit` when audit is enabled
+	extras: () => ({ audit: 'shadow' }),
+	audit: {
+		sink: () => {},
+		onError: () => {},
+		resolveActor: () => undefined
+	}
+})
+
+createFn({
+	procedures: { public: auditBase },
+	default: 'public',
+	extrasByProcedure: {
+		// @ts-expect-error scoped extras cannot shadow `audit` when audit is enabled
+		public: () => ({ audit: 'shadow' })
+	},
+	audit: {
+		sink: () => {},
+		onError: () => {},
+		resolveActor: () => undefined
+	}
+})
+
+// `fnLive`, `createPubSub`, and `defineScopedChangeBus` accept typed `audit` options.
+export const auditedLiveRoute = auditedConsumerFactory.fnLive({
+	name: 'audit.live',
+	input: z.object({ id: z.string() }),
+	audit: {
+		target: ({ input, context }) => ({
+			type: 'live',
+			id: `${context.user.id}:${input.id}`
+		}),
+		metadata: { severity: 'high' }
+	},
+	handler: ({ input, audit }) => {
+		audit.metadata({ ticketId: input.id })
+		return { id: input.id }
+	},
+	live: {
+		eventSchema: z.object({ id: z.string() }),
+		channel: ({ id }) => `audit:${id}`,
+		audit: { action: 'audit.live.sub', onFailure: 'closed' }
+	}
+})
+
+export const auditedPubSubRoute = auditedConsumerFactory.createPubSub({
+	name: 'audit.pubsub',
+	channel: 'audit:pub',
+	inputSchema: z.object({ room: z.string() }),
+	eventSchema: z.object({ room: z.string() }),
+	authFn: true,
+	audit: {
+		target: ({ input }) => ({ type: 'room', id: input.room }),
+		metadata: { severity: 'low' }
+	}
+})
+
+const defineAuditedChangeBus = defineScopedChangeBus(
+	auditedConsumerFactory.createPubSub,
+	{
+		subscribe: () => 'scope-1',
+		publish: (event: { scope: string }) => event.scope
+	}
+)
+export const auditedScopedBus = defineAuditedChangeBus({
+	name: 'audit.scoped',
+	prefix: 'audit:scoped',
+	eventSchema: z.object({ scope: z.string() }),
+	audit: { action: 'audit.scoped.watch', metadata: { severity: 'low' } }
+})

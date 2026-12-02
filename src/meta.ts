@@ -4,6 +4,7 @@ import {
 	getAsyncIteratorObjectSchemasDetails
 } from '@orpc/contract'
 import type { AnyProcedure } from '@orpc/server'
+import type { StoredAuditMeta } from './audit/types.js'
 import {
 	FN_META_KEY,
 	openapiRoute,
@@ -12,7 +13,7 @@ import {
 	withStoredFnMeta
 } from './compatibility.js'
 
-export { FN_META_KEY }
+export { FN_META_KEY, type StoredAuditMeta }
 
 /**
  * Picks procedures by `(procedure, path)`; also fits oRPC's handler and
@@ -61,6 +62,8 @@ export type StoredFnMeta = {
 	guards?: Record<string, unknown>
 	/** Guards decided per call through `guardResolvers`. */
 	dynamicGuards?: readonly string[]
+	/** Serializable audit declaration, when the route explicitly set `audit`. */
+	audit?: StoredAuditMeta
 }
 
 export type FnMeta<
@@ -92,6 +95,8 @@ export type FnMeta<
 	guards: Record<string, unknown>
 	/** Guards the route decides per call through `guardResolvers`. */
 	dynamicGuards: readonly string[]
+	/** Serializable audit declaration set on the route, or undefined when omitted. */
+	audit: StoredAuditMeta | undefined
 }
 
 /**
@@ -149,7 +154,8 @@ export function readFnMeta<T extends AnyProcedure | AnyProcedureContract>(
 		inputSchema: single(def.inputSchemas),
 		outputSchema: single(def.outputSchemas),
 		guards: stored?.guards ?? {},
-		dynamicGuards: stored?.dynamicGuards ?? []
+		dynamicGuards: stored?.dynamicGuards ?? [],
+		audit: stored?.audit
 	}
 	return result as unknown as FnMetaOf<T>
 }

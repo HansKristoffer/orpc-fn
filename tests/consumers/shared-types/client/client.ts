@@ -7,7 +7,7 @@ import type {
 	RouterClient
 } from '@orpc/server'
 import { createTanstackQueryUtils } from '@orpc/tanstack-query'
-import type { AppRouter, Cat } from 'api-types'
+import type { AppRouter, AuditedRouter, Cat } from 'api-types'
 import { createRpcLink } from 'orpc-fn/client'
 
 type IsAny<T> = 0 extends 1 & T ? true : false
@@ -19,10 +19,12 @@ type Equal<A, B> =
 
 export const link = createRpcLink({ url: 'https://api.example/rpc' })
 export const client: RouterClient<AppRouter> = createORPCClient(link)
+export const auditedClient: RouterClient<AuditedRouter> = createORPCClient(link)
 export const orpc = createTanstackQueryUtils(client)
 
 type Inputs = InferRouterInputs<AppRouter>
 type Outputs = InferRouterOutputs<AppRouter>
+type AuditedOutputs = InferRouterOutputs<AuditedRouter>
 export type Checks = [
 	Expect<Equal<Cat, { id: string; name: string }>>,
 	Expect<Equal<Outputs['cats']['list'], Cat[]>>,
@@ -31,7 +33,8 @@ export type Checks = [
 	Expect<Equal<Outputs['health']['ping'], { pong: true }>>,
 	Expect<Equal<Outputs['cats']['count'], { count: number }>>,
 	Expect<Equal<Inputs['cats']['watchCount'], { partnerId: string }>>,
-	Expect<IsAny<Outputs['legacy']['read']>>
+	Expect<IsAny<Outputs['legacy']['read']>>,
+	Expect<Equal<AuditedOutputs['cats']['delete'], { deletedId: string }>>
 ]
 
 export async function createCat(name: string) {

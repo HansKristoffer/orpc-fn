@@ -1,6 +1,7 @@
 import type { RequestContext } from '@mastra/core/request-context'
 import { createTool, type Tool } from '@mastra/core/tools'
 import { type AnyProcedure, call } from '@orpc/server'
+import { withAuditChannel } from './audit/bridge.js'
 import { procedureDefinition, soleSchema } from './compatibility.js'
 import {
 	isObjectJsonSchema,
@@ -170,10 +171,13 @@ export function createMastraTool<TProc extends AnyProcedure>(
 				)
 			}
 			try {
+				const callContext = withAuditChannel(procedure, context, 'mastra')
 				const result = await call(
 					procedure,
 					procedureInput ? input : undefined,
-					ctx?.abortSignal ? { context, signal: ctx.abortSignal } : { context }
+					ctx?.abortSignal
+						? { context: callContext, signal: ctx.abortSignal }
+						: { context: callContext }
 				)
 				finish('success')
 				return result

@@ -1,3 +1,33 @@
+export { isDeniedAuditError } from './audit/runtime.js'
+export type {
+	AuditActor,
+	AuditActorType,
+	AuditAdHocEvent,
+	AuditChanges,
+	AuditChannel,
+	AuditConfig,
+	AuditCorrelation,
+	AuditDenialPredicate,
+	AuditErrorPhase,
+	AuditEvent,
+	AuditFailureMode,
+	AuditFieldChange,
+	AuditImpersonator,
+	AuditOutcome,
+	AuditRawRequest,
+	AuditRecorder,
+	AuditRequestInfo,
+	AuditSink,
+	AuditSinkFn,
+	AuditSinkObject,
+	AuditStreamPhase,
+	AuditTarget,
+	AuditTargetInput,
+	RouteAuditConfig,
+	RouteAuditDisabled,
+	RouteAuditOption,
+	StoredAuditMeta
+} from './audit/types.js'
 export { type BoundCall, createBoundCall } from './bound-call.js'
 export {
 	type CreateFnOptions,
@@ -48,6 +78,7 @@ export type {
 	FnContext,
 	FnDefinition,
 	FnProcedure,
+	FnRouteAudit,
 	FnRouteBase,
 	FnRouteOptions,
 	Guard,

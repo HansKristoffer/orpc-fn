@@ -14,6 +14,8 @@ export interface SpanLike {
 	setStatus(status: { code: number; message?: string }): unknown
 	recordException(exception: Error): unknown
 	end(): unknown
+	/** Optional: used by audit logging to record active `traceId` and `spanId`. */
+	spanContext?(): { traceId: string; spanId: string }
 }
 
 type SpanOptionsLike = {

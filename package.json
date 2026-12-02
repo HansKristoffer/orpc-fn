@@ -42,6 +42,10 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
+		"./audit": {
+			"types": "./dist/audit/index.d.ts",
+			"import": "./dist/audit/index.js"
+		},
 		"./live": {
 			"types": "./dist/live/index.d.ts",
 			"import": "./dist/live/index.js"

@@ -6,6 +6,18 @@ import type {
 	ORPCErrorConstructorMap
 } from '@orpc/contract'
 import { type AnyProcedure, ORPCError, os } from '@orpc/server'
+import {
+	AUDIT_CALL_META,
+	type AuditCallMeta,
+	markAuditEnabled
+} from './audit/bridge.js'
+import {
+	type AuditInvocationHandle,
+	createAuditRuntime,
+	normalizeRouteAudit,
+	type RuntimeAuditConfig
+} from './audit/runtime.js'
+import type { AuditConfig, StoredAuditMeta } from './audit/types.js'
 import { type BoundCall, createBoundCall } from './bound-call.js'
 import {
 	decorateProcedure,
@@ -52,6 +64,7 @@ import {
 	REQUEST_TIMING
 } from './timing.js'
 import {
+	type AuditHandlerParamKey,
 	type BuilderLike,
 	type CompletedHookEvent,
 	type CurrentContextOf,
@@ -62,6 +75,7 @@ import {
 	type Guard,
 	type GuardOptions,
 	type GuardParams,
+	type HandlerParamKey,
 	type MaybePromise,
 	type ProcedureHookParams,
 	type ProcedureSpecOf,
@@ -114,6 +128,7 @@ type RuntimeOptions = {
 	errorMessages?: 'all' | 'unexpected'
 	routePolicy?: (route: Record<string, unknown>) => void
 	pubsub?: PubSubRuntimeOptions
+	audit?: RuntimeAuditConfig
 }
 
 const INVOCATION = Symbol('orpc-fn.invocation')
@@ -129,13 +144,18 @@ const HANDLER_PARAM_KEYS = [
 	'lastEventId'
 ] as const
 
-function assertNoReservedExtra(extra: object): void {
+function assertNoReservedExtra(extra: object, hasAudit: boolean): void {
 	for (const reserved of HANDLER_PARAM_KEYS) {
 		if (Object.hasOwn(extra, reserved)) {
 			throw new TypeError(
 				`orpc-fn: extra "${reserved}" shadows a handler parameter`
 			)
 		}
+	}
+	if (hasAudit && Object.hasOwn(extra, 'audit')) {
+		throw new TypeError(
+			'orpc-fn: extra "audit" shadows the audit recorder parameter'
+		)
 	}
 }
 
@@ -155,6 +175,8 @@ export type RoutePolicyParams<
 	meta: Partial<TMeta>
 	stream: boolean
 	tags: readonly TTag[]
+	/** Serializable audit declaration set on the route, or undefined when omitted. */
+	audit: StoredAuditMeta | undefined
 }
 
 export type CreateFnOptions<
@@ -169,7 +191,9 @@ export type CreateFnOptions<
 	TScoped extends Partial<Record<keyof TProcedures, object>> = Record<
 		never,
 		never
-	>
+	>,
+	TReserved extends PropertyKey = HandlerParamKey,
+	TAudit = undefined
 > = {
 	/** Named oRPC builders, e.g. `{ public: os.$context<Ctx>(), protected: authed }`. */
 	procedures: TProcedures
@@ -196,7 +220,9 @@ export type CreateFnOptions<
 			signal: AbortSignal | undefined
 			name: string
 			procedure: K
-		}) => MaybePromise<TScoped[K] & ScopedExtrasGuard<NoInfer<TScoped[K]>>>
+		}) => MaybePromise<
+			TScoped[K] & ScopedExtrasGuard<NoInfer<TScoped[K]>, TReserved>
+		>
 	}
 	/**
 	 * Checks run before the handler; each key becomes a typed `fn()` option.
@@ -267,6 +293,8 @@ export type CreateFnOptions<
 	) => void
 	/** Needed for `fnLive` and `createPubSub`. */
 	pubsub?: PubSubRuntimeOptions
+	/** Opt-in SOC 2 / ISO compliance audit pipeline. */
+	audit?: TAudit
 }
 
 type Definition<
@@ -281,7 +309,8 @@ type Definition<
 	TScoped extends Partial<Record<keyof TProcedures, object>> = Record<
 		never,
 		never
-	>
+	>,
+	TAuditMeta extends Record<string, unknown> | undefined = undefined
 > = {
 	procedures: { [K in keyof TProcedures]: ProcedureSpecOf<TProcedures[K]> }
 	default: TDefault
@@ -292,6 +321,7 @@ type Definition<
 	tag: TTag
 	span: SpanOf<TOtel>
 	logger: TLogger
+	audit: TAuditMeta
 }
 
 type AllExtras<TDef extends FnDefinition> =
@@ -361,6 +391,89 @@ export type FnFactory<TDef extends FnDefinition> = {
 }
 
 /**
+ * Wraps a streaming route's async iterator to audit stream open (before yielding
+ * the first item), mid-stream errors/revocations, and clean admission release.
+ */
+function wrapAuditedStream<T>(
+	stream: AsyncIterator<T> & AsyncIterable<T>,
+	audit: AuditInvocationHandle
+): AsyncIterator<T> & AsyncIterable<T> {
+	let settled = false
+	const finishOnce = () => {
+		if (settled) return
+		settled = true
+		audit.finish()
+	}
+	const wrapped: AsyncIterator<T> & AsyncIterable<T> = {
+		async next(...args) {
+			let result: IteratorResult<T>
+			try {
+				result = await stream.next(...args)
+			} catch (error) {
+				try {
+					await audit.settleStream(error)
+				} finally {
+					finishOnce()
+				}
+				throw error
+			}
+			try {
+				await audit.markStreamOpened()
+			} catch (auditError) {
+				try {
+					await stream.return?.()
+				} catch {
+					/* Release the stream after closed-mode open audit failure. */
+				}
+				finishOnce()
+				throw auditError
+			}
+			if (result.done) finishOnce()
+			return result
+		},
+		async return(value) {
+			try {
+				return (
+					(await stream.return?.(value)) ?? {
+						done: true as const,
+						value: undefined
+					}
+				)
+			} finally {
+				finishOnce()
+			}
+		},
+		async throw(error) {
+			try {
+				if (!stream.throw) throw error
+				const result = await stream.throw(error)
+				if (result.done) finishOnce()
+				return result
+			} catch (err) {
+				try {
+					await audit.settleStream(err)
+				} finally {
+					finishOnce()
+				}
+				throw err
+			}
+		},
+		[Symbol.asyncIterator]: () => wrapped
+	}
+	return wrapped
+}
+
+type ReservedKeysFor<TAudit> = [keyof TAudit] extends [never]
+	? HandlerParamKey
+	: AuditHandlerParamKey
+
+type AuditDefFor<TAudit, TAuditMeta extends Record<string, unknown>> = [
+	keyof TAudit
+] extends [never]
+	? undefined
+	: TAuditMeta
+
+/**
  * Builds the app's `fn` and friends once. Everything app-specific (auth,
  * context, database, queues, i18n, permissions) is injected here.
  */
@@ -376,7 +489,9 @@ export function createFn<
 	TScoped extends Partial<Record<keyof TProcedures, object>> = Record<
 		never,
 		never
-	>
+	>,
+	TAuditMeta extends Record<string, unknown> = Record<string, unknown>,
+	TAudit extends object = Record<never, never>
 >(
 	options: CreateFnOptions<
 		TProcedures,
@@ -387,9 +502,11 @@ export function createFn<
 		TTag,
 		TOtel,
 		TLogger,
-		TScoped
+		TScoped,
+		ReservedKeysFor<NoInfer<TAudit>>,
+		TAudit & AuditConfig<TProcedures, TMeta, TAuditMeta>
 	> &
-		FiniteExtras<NoInfer<TExtras>>
+		FiniteExtras<NoInfer<TExtras>, ReservedKeysFor<NoInfer<TAudit>>>
 ): FnFactory<
 	Definition<
 		TProcedures,
@@ -400,10 +517,14 @@ export function createFn<
 		TTag,
 		TOtel,
 		TLogger,
-		TScoped
+		TScoped,
+		AuditDefFor<TAudit, TAuditMeta>
 	>
 > {
 	const runtime = options as unknown as RuntimeOptions
+	const auditRuntime =
+		runtime.audit !== undefined ? createAuditRuntime(runtime.audit) : undefined
+	const hasAudit = auditRuntime !== undefined
 	const configuredExpected = runtime.isExpectedError ?? isExpectedClientError
 	const isExpectedError = (error: unknown) => {
 		let expected: boolean
@@ -497,6 +618,9 @@ export function createFn<
 		input: unknown
 		context: unknown
 		handlerStarted: boolean
+		middlewarePassed: boolean
+		handlerEntered: boolean
+		audit: AuditInvocationHandle | undefined
 	}
 	// Each guarded route's guard runner, for `fnLive` to repeat before updates.
 	const guardRunners = new WeakMap<object, GuardRunner>()
@@ -512,12 +636,14 @@ export function createFn<
 			stream,
 			errors,
 			guardResolvers,
+			audit: rawAudit,
 			route,
 			guardChecks
 		} = normalizeRoute(routeOptions, isGuard, allowedTags)
 		const key = resolveKey(procedure, name)
 		let builder = runtime.procedures[key]
 		if (!builder) throw new Error(`orpc-fn: unknown procedure "${key}"`)
+		const routeAudit = normalizeRouteAudit(rawAudit, name, hasAudit)
 
 		const staticGuards = Object.fromEntries(guardChecks)
 		const resolverEntries = Object.entries(guardResolvers)
@@ -528,6 +654,7 @@ export function createFn<
 		const scopedExtras = runtime.extrasByProcedure?.[key]
 		const hasExtraFactories =
 			runtime.extras !== undefined || scopedExtras !== undefined
+		const tags = (route.tags as string[] | undefined) ?? []
 		runtime.routePolicy?.({
 			name,
 			procedure: key,
@@ -535,7 +662,8 @@ export function createFn<
 			dynamicGuards,
 			meta,
 			stream,
-			tags: (route.tags as string[] | undefined) ?? []
+			tags,
+			audit: routeAudit.stored
 		})
 
 		/** The route's static, then resolved, guards: before the handler, and before each live update. */
@@ -617,7 +745,8 @@ export function createFn<
 			meta,
 			stream,
 			guards: staticGuards,
-			dynamicGuards
+			dynamicGuards,
+			...(routeAudit.stored !== undefined ? { audit: routeAudit.stored } : {})
 		}
 		builder = builder.meta(
 			openapiMetaPlugin({ operationId: name, ...route }),
@@ -640,37 +769,69 @@ export function createFn<
 			scoped: object | undefined,
 			overrides: object | undefined
 		) => {
-			if (overrides !== undefined) assertNoReservedExtra(overrides)
+			if (overrides !== undefined) assertNoReservedExtra(overrides, hasAudit)
+			state.handlerEntered = true
 			const boundCall = createBoundCall(params.context, params.signal, tracing)
 			if (
 				shared === undefined &&
 				scoped === undefined &&
 				overrides === undefined
 			) {
-				return handler({
-					input: params.input,
-					context: params.context,
-					call: boundCall,
-					signal: params.signal,
-					span: state.span,
-					logger: state.logger,
-					errors: params.errors,
-					lastEventId: params.lastEventId
-				})
+				return handler(
+					state.audit !== undefined
+						? {
+								input: params.input,
+								context: params.context,
+								call: boundCall,
+								signal: params.signal,
+								span: state.span,
+								logger: state.logger,
+								errors: params.errors,
+								lastEventId: params.lastEventId,
+								audit: state.audit.recorder
+							}
+						: {
+								input: params.input,
+								context: params.context,
+								call: boundCall,
+								signal: params.signal,
+								span: state.span,
+								logger: state.logger,
+								errors: params.errors,
+								lastEventId: params.lastEventId
+							}
+				)
 			}
-			return handler({
-				...shared,
-				...scoped,
-				...overrides,
-				input: params.input,
-				context: params.context,
-				call: boundCall,
-				signal: params.signal,
-				span: state.span,
-				logger: state.logger,
-				errors: params.errors,
-				lastEventId: params.lastEventId
-			})
+			return handler(
+				state.audit !== undefined
+					? {
+							...shared,
+							...scoped,
+							...overrides,
+							input: params.input,
+							context: params.context,
+							call: boundCall,
+							signal: params.signal,
+							span: state.span,
+							logger: state.logger,
+							errors: params.errors,
+							lastEventId: params.lastEventId,
+							audit: state.audit.recorder
+						}
+					: {
+							...shared,
+							...scoped,
+							...overrides,
+							input: params.input,
+							context: params.context,
+							call: boundCall,
+							signal: params.signal,
+							span: state.span,
+							logger: state.logger,
+							errors: params.errors,
+							lastEventId: params.lastEventId
+						}
+			)
 		}
 
 		const runAfterGuards = (
@@ -698,20 +859,20 @@ export function createFn<
 			if (isPromiseLike(maybeShared)) {
 				return (async () => {
 					const shared = (await maybeShared) as object | undefined
-					if (shared !== undefined) assertNoReservedExtra(shared)
+					if (shared !== undefined) assertNoReservedExtra(shared, hasAudit)
 					let scoped: object | undefined
 					if (scopedExtras) {
 						const maybeScoped = scopedExtras(extraParams)
 						scoped = (
 							isPromiseLike(maybeScoped) ? await maybeScoped : maybeScoped
 						) as object | undefined
-						if (scoped !== undefined) assertNoReservedExtra(scoped)
+						if (scoped !== undefined) assertNoReservedExtra(scoped, hasAudit)
 					}
 					return invokeHandler(params, state, shared, scoped, overrides)
 				})()
 			}
 			const shared = maybeShared as object | undefined
-			if (shared !== undefined) assertNoReservedExtra(shared)
+			if (shared !== undefined) assertNoReservedExtra(shared, hasAudit)
 			if (!scopedExtras) {
 				return invokeHandler(params, state, shared, undefined, overrides)
 			}
@@ -719,12 +880,12 @@ export function createFn<
 			if (isPromiseLike(maybeScoped)) {
 				return maybeScoped.then((resolved) => {
 					const scoped = resolved as object | undefined
-					if (scoped !== undefined) assertNoReservedExtra(scoped)
+					if (scoped !== undefined) assertNoReservedExtra(scoped, hasAudit)
 					return invokeHandler(params, state, shared, scoped, overrides)
 				})
 			}
 			const scoped = maybeScoped as object | undefined
-			if (scoped !== undefined) assertNoReservedExtra(scoped)
+			if (scoped !== undefined) assertNoReservedExtra(scoped, hasAudit)
 			return invokeHandler(params, state, shared, scoped, overrides)
 		}
 
@@ -735,6 +896,7 @@ export function createFn<
 			state.context = context
 			state.input = params.input
 			state.handlerStarted = true
+			state.middlewarePassed = true
 
 			if (runtime.spanAttributes) {
 				try {
@@ -795,17 +957,36 @@ export function createFn<
 			os
 				.use(async ({ context, next }) => {
 					const started = performance.now()
+					const ctxMap = context as Record<symbol, unknown>
+					const parentInvocation = ctxMap[INVOCATION] as Invocation | undefined
+					const callMeta = ctxMap[AUDIT_CALL_META] as AuditCallMeta | undefined
 					const state: Invocation = {
 						span: undefined,
 						logger: defaultLogger,
 						input: undefined,
 						context,
-						handlerStarted: false
+						handlerStarted: false,
+						middlewarePassed: false,
+						handlerEntered: false,
+						audit: undefined
 					}
-					if (!tracing.enabled && !stream) {
+					const auditHandle = auditRuntime?.beginInvocation({
+						routeAudit,
+						routeName: name,
+						procedureKey: key,
+						stream,
+						tags,
+						meta,
+						callMeta,
+						parent: parentInvocation?.audit?.childChain,
+						startedAt: started,
+						getState: () => state
+					})
+					state.audit = auditHandle
+
+					if (!tracing.enabled && !stream && !auditHandle) {
 						if (hasCustomLogger) state.logger = createLogger('fn', undefined)
-						const ctxMap = context as Record<symbol, unknown>
-						const requestTiming = ctxMap[INVOCATION]
+						const requestTiming = parentInvocation
 							? undefined
 							: (ctxMap[REQUEST_TIMING] as InvocationTiming | undefined)
 						let outputValue: unknown
@@ -860,6 +1041,7 @@ export function createFn<
 						}
 						return { output: outputValue, context }
 					}
+
 					const result = await tracing.inSpan(
 						name,
 						'SERVER',
@@ -871,21 +1053,47 @@ export function createFn<
 								span.setAttribute('fn.procedure', key)
 							}
 							// Nested calls run inside their caller's time.
-							const ctxMap = context as Record<symbol, unknown>
-							const requestTiming = ctxMap[INVOCATION]
+							const requestTiming = parentInvocation
 								? undefined
 								: (ctxMap[REQUEST_TIMING] as InvocationTiming | undefined)
-							if (requestTiming) enterOverlap(requestTiming.running)
+							let delegatedToStream = false
+							let auditSettled = false
 							try {
-								const result = await next({ context: { [INVOCATION]: state } })
-								await checkStreamOutput(result.output)
-								return result.output
+								auditHandle?.checkAdmission()
+								let outputValue: unknown
+								if (requestTiming) enterOverlap(requestTiming.running)
+								try {
+									const nextResult = await next({
+										context: { [INVOCATION]: state }
+									})
+									outputValue = nextResult.output
+									await checkStreamOutput(outputValue)
+								} finally {
+									if (requestTiming) {
+										requestTiming.procedureMs += leaveOverlap(
+											requestTiming.running
+										)
+										requestTiming.calls++
+									}
+								}
+								if (auditHandle) {
+									if (stream && isAsyncIteratorObject(outputValue)) {
+										delegatedToStream = true
+										return wrapAuditedStream(outputValue, auditHandle)
+									}
+									auditSettled = true
+									await auditHandle.settle({ success: true })
+								}
+								return outputValue
+							} catch (error) {
+								if (auditHandle && !delegatedToStream && !auditSettled) {
+									auditSettled = true
+									await auditHandle.settle({ success: false, error })
+								}
+								throw error
 							} finally {
-								if (requestTiming) {
-									requestTiming.procedureMs += leaveOverlap(
-										requestTiming.running
-									)
-									requestTiming.calls++
+								if (auditHandle && !delegatedToStream) {
+									auditHandle.finish()
 								}
 							}
 						},
@@ -916,6 +1124,7 @@ export function createFn<
 				.router({ route: built }).route
 		)
 		if (runGuards) guardRunners.set(decorated, runGuards)
+		if (hasAudit) markAuditEnabled(decorated)
 		return decorated
 	}
 
@@ -928,6 +1137,7 @@ export function createFn<
 				const {
 					[INVOCATION]: _invocation,
 					[EXTRAS_OVERRIDE]: _overrides,
+					[AUDIT_CALL_META]: _auditCallMeta,
 					...rest
 				} = observedContext as Record<PropertyKey, unknown>
 				observedContext = rest
@@ -962,11 +1172,21 @@ export function createFn<
 		logger[level]('fn.completed', base)
 	}
 
+	const auditOf = (context: unknown): AuditInvocationHandle | undefined =>
+		typeof context === 'object' && context !== null
+			? (
+					(context as Record<symbol, unknown>)[INVOCATION] as
+						| Invocation
+						| undefined
+				)?.audit
+			: undefined
+
 	const live = createLiveRuntime({
 		fn,
 		tracing,
 		createLogger,
-		pubsub: runtime.pubsub
+		pubsub: runtime.pubsub,
+		auditOf
 	})
 
 	const readMeta = (procedure: AnyProcedure | AnyProcedureContract): FnMeta =>
@@ -980,7 +1200,8 @@ export function createFn<
 			fn,
 			createChannel: live.createChannel,
 			isGuard,
-			guardsOf: (procedure) => guardRunners.get(procedure)
+			guardsOf: (procedure) => guardRunners.get(procedure),
+			auditOf
 		}),
 		fnLivePatch,
 		createPubSub: live.createPubSub,
@@ -998,7 +1219,9 @@ export function createFn<
 				signal,
 				tracing
 			),
-		shutdown: live.shutdown,
+		shutdown: auditRuntime
+			? () => auditRuntime.shutdown(() => live.shutdown())
+			: live.shutdown,
 		drainPubSubSubscribers: live.drainPubSubSubscribers,
 		activePubSubSubscriberCount: live.activePubSubSubscriberCount
 	} as unknown as FnFactory<
@@ -1011,7 +1234,8 @@ export function createFn<
 			TTag,
 			TOtel,
 			TLogger,
-			TScoped
+			TScoped,
+			AuditDefFor<TAudit, TAuditMeta>
 		>
 	>
 }

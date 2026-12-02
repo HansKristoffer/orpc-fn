@@ -6,21 +6,35 @@ const temporary = await mkdtemp(join(root, '.type-benchmark-'))
 const count = 300
 /** Allowed growth in instantiations over HEAD before the check fails. */
 const maxGrowth = Number(process.env.TYPES_PERF_MAX_GROWTH ?? 0.05)
+/** Allowed instantiation overhead of an audit-enabled 300-route app over the non-audit baseline. */
+const maxAuditOverhead = Number(
+	process.env.TYPES_PERF_MAX_AUDIT_OVERHEAD ?? 0.15
+)
 // App-shaped: two builders, shared and scoped extras, two guards, typed meta,
 // explicit and inferred outputs, all read back through RouterClient.
-const route = (i: number) => {
+const route = (i: number, audited = false) => {
 	const procedure = i % 3 === 0 ? 'public' : 'protected'
 	const guards =
 		procedure === 'protected' ? "permission: true, flags: ['beta'], " : ''
 	const output = i % 2 === 0 ? 'output: z.object({ id: z.string() }), ' : ''
+	const auditOpt = audited
+		? i % 4 === 0
+			? `audit: { action: 'route.${i}', target: ({ input }) => ({ type: 'item', id: input.id }) }, `
+			: i % 2 === 0
+				? 'audit: true, '
+				: ''
+		: ''
 	const handler =
 		procedure === 'protected'
-			? '({ input, db, userId }) => ({ id: db.query(input.id) + userId })'
+			? audited && i % 2 === 0
+				? "({ input, db, userId, audit }) => { audit.reason('ok'); return { id: db.query(input.id) + userId } }"
+				: '({ input, db, userId }) => ({ id: db.query(input.id) + userId })'
 			: '({ input, db }) => ({ id: db.query(input.id) })'
-	return `const route${i} = fn({ name: 'route${i}', procedure: '${procedure}', ${guards}meta: { audit: ${i % 2 === 0} }, input: z.object({ id: z.string() }), ${output}handler: ${handler} })`
+	return `const route${i} = fn({ name: 'route${i}', procedure: '${procedure}', ${guards}${auditOpt}meta: { audit: ${i % 2 === 0} }, input: z.object({ id: z.string() }), ${output}handler: ${handler} })`
 }
 const fixture = (
-	entry: string
+	entry: string,
+	audited = false
 ) => `import { createFn, defineMeta } from '${entry}'
 import { os, type RouterClient } from '@orpc/server'
 import { z } from 'zod'
@@ -34,9 +48,21 @@ const { fn } = createFn({
 		permission: (value: boolean) => { if (!value) throw new Error('denied') },
 		flags: (value: string[]) => value.length > 0
 	},
-	meta: defineMeta<{ audit?: boolean }>()
+	meta: defineMeta<{ audit?: boolean }>()${
+		audited
+			? `,
+	audit: {
+		sink: () => {},
+		onError: () => {},
+		resolveActor: ({ context, contextReady }) =>
+			contextReady && 'user' in context && context.user
+				? { id: context.user.id, type: 'user' }
+				: { id: 'anonymous', type: 'anonymous' }
+	}`
+			: ''
+	}
 })
-${Array.from({ length: count }, (_, i) => route(i)).join('\n')}
+${Array.from({ length: count }, (_, i) => route(i, audited)).join('\n')}
 export const router = { ${Array.from({ length: count }, (_, i) => `route${i}`).join(', ')} }
 declare const client: RouterClient<typeof router>
 export const ids = [${Array.from({ length: count }, (_, i) => `client.route${i}({ id: '${i}' }).then((output) => output.id)`).join(', ')}]
@@ -76,6 +102,10 @@ async function check(path: string) {
 }
 try {
 	await writeFile(join(temporary, 'current.ts'), fixture('../src/index.js'))
+	await writeFile(
+		join(temporary, 'current-audit.ts'),
+		fixture('../src/index.js', true)
+	)
 	const archive = Bun.spawn(['git', 'archive', 'HEAD', 'src'], {
 		cwd: root,
 		stdout: 'pipe'
@@ -90,12 +120,22 @@ try {
 	await writeFile(join(temporary, 'baseline.ts'), fixture('./src/index.js'))
 	const baseline = await check(join(temporary, 'baseline.ts'))
 	const current = await check(join(temporary, 'current.ts'))
+	const currentAudit = await check(join(temporary, 'current-audit.ts'))
 	console.log(`Baseline (${count} routes)\n${baseline}`)
 	console.log(`Current (${count} routes)\n${current}`)
+	console.log(`Current with audit (${count} routes)\n${currentAudit}`)
 	const growth = instantiations(current) / instantiations(baseline) - 1
 	if (!(growth <= maxGrowth)) {
 		console.error(
 			`Instantiations grew ${(growth * 100).toFixed(1)}% (limit ${(maxGrowth * 100).toFixed(0)}%)`
+		)
+		process.exitCode = 1
+	}
+	const auditOverhead =
+		instantiations(currentAudit) / instantiations(baseline) - 1
+	if (!(auditOverhead <= maxAuditOverhead)) {
+		console.error(
+			`Audit-enabled instantiations grew ${(auditOverhead * 100).toFixed(1)}% over non-audit baseline (limit ${(maxAuditOverhead * 100).toFixed(0)}%)`
 		)
 		process.exitCode = 1
 	}

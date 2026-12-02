@@ -84,16 +84,17 @@ createFn({
   onCompleted,     // (event) => extra attributes for the fn.completed log
   isExpectedError, // default: ORPCError oRPC answers with a 4xx, or AbortError
   errorMessages,   // 'all' (default) | 'unexpected': leave expected errors' text out of fn.completed
-  routePolicy,     // ({ name, procedure, guards, dynamicGuards, meta, stream, tags }) => void; throw to reject a route
+  routePolicy,     // ({ name, procedure, guards, dynamicGuards, meta, audit, stream, tags }) => void; throw to reject a route
+  audit,           // { sink, onError, resolveActor, resolveRequest?, onFailure?, auditDenials?, nested?, redact?, beforeEmit? }
   pubsub           // { transport (or () => transport, created on first use), namespace?, ownsTransport?, safePublish?, maxStreamAgeMs?, maxQueueSize?, maxIngressSize?, maxReplaySize?, initializationTimeoutMs?, onDrop?, onMetric? } for fnLive / createPubSub
 })
 ```
 
 It returns `fn`, `fnLive`, `fnLivePatch`, `createPubSub`, `createPublisher`, `createRouter`, `readMeta`, `createCall`, `createTestCall`, `shutdown`, `drainPubSubSubscribers` and `activePubSubSubscriberCount`.
 
-Procedure builders must not set an input or output schema (`os.input(...)`); put schemas on routes. Guard keys cannot reuse route option names. Application metadata lives in a typed `meta` object and may share names with guards or route options. Unknown top-level route options and extras that shadow built-in handler params are rejected. Scoped extras replace matching shared keys, with handler types reflecting that precedence.
+Procedure builders must not set an input or output schema (`os.input(...)`); put schemas on routes. Guard keys cannot reuse route option names (including `audit`). Application metadata lives in a typed `meta` object and may share names with guards or route options. Unknown top-level route options and extras that shadow built-in handler params (including `audit` when `createFn({ audit })` is configured) are rejected. Scoped extras replace matching shared keys, with handler types reflecting that precedence.
 
-**`fn(options)`** has four overloads (input and output schema, each given or inferred). Route options: `name` (required; operationId and span name), `procedure`, `path`, `method`, `summary`, `description`, `tags`, `deprecated`, `successStatus`, `successDescription`, `inputStructure`, `outputStructure`, configured guard keys, `guardResolvers`, `meta`, `stream` and native `errors` declarations. Core schemas use Standard Schema; the live and tool adapters read Zod 4 schemas ([Zod 3.25](#zod-325)). The handler receives `input`, `context`, `call`, `signal`, `span`, `logger`, native typed `errors`, `lastEventId` and your extras. With an output schema, the handler returns the schema's input type and callers receive its output type, so `output: z.string().transform(Number)` means the handler returns a string and callers get a number.
+**`fn(options)`** has four overloads (input and output schema, each given or inferred). Route options: `name` (required; operationId and span name), `procedure`, `path`, `method`, `summary`, `description`, `tags`, `deprecated`, `successStatus`, `successDescription`, `inputStructure`, `outputStructure`, configured guard keys, `guardResolvers`, `meta`, `audit` (when `createFn({ audit })` is configured), `stream` and native `errors` declarations. Core schemas use Standard Schema; the live and tool adapters read Zod 4 schemas ([Zod 3.25](#zod-325)). The handler receives `input`, `context`, `call`, `signal`, `span`, `logger`, native typed `errors`, `lastEventId`, `audit` (when `createFn({ audit })` is configured) and your extras. With an output schema, the handler returns the schema's input type and callers receive its output type, so `output: z.string().transform(Number)` means the handler returns a string and callers get a number.
 
 **Guards** run inside the span, before the handler, and only on routes that set their option. A route's guard values are stored in its meta: `readMeta(route).guards` returns them typed (`{ permission: 'deal.read' }`) and `dynamicGuards` names the ones a resolver decides, so a tool list or an audit reads the route's own declaration. To require a decision on every route, reject the rest at definition with `routePolicy`:
 
@@ -119,7 +120,7 @@ Completion hooks discriminate by `procedure` and `handlerStarted`. Before handle
 
 `walkProcedures(router, (procedure, path) => …)` calls back with every procedure in a router (contract-only entries skipped), for a tool catalog or a route audit; resolve lazy routers first with oRPC's `unlazyRouter`. `withFnMeta(route, meta)` returns a copy of a `fn()` route with `meta` merged over its app meta, typed by the factory's `meta`, and leaves the route alone, e.g. for a test that needs another approval rule.
 
-Also exported: `defineMeta`, `createStreamManifest`, `createStreamManifestAsync`, `renderStreamManifest`, `walkProcedures`, `withFnMeta`, `isExpectedClientError`, `errorStatusOf`, `createRouter`, `createBoundCall`, and the types `HandlerParams`, `RouteConfig`, `BoundCall`, `FnMeta`, `FnContext`, `FnCompletedEvent`, `ProcedureInput`, `ProcedureOutput`, `ProcedureContext`, `InitialContextOf`, `CurrentContextOf` and `GuardOptions`.
+Also exported: `defineMeta`, `createStreamManifest`, `createStreamManifestAsync`, `renderStreamManifest`, `walkProcedures`, `withFnMeta`, `isExpectedClientError`, `isDeniedAuditError`, `errorStatusOf`, `createRouter`, `createBoundCall`, and the types `HandlerParams`, `RouteConfig`, `BoundCall`, `FnMeta`, `FnContext`, `FnCompletedEvent`, `ProcedureInput`, `ProcedureOutput`, `ProcedureContext`, `InitialContextOf`, `CurrentContextOf`, `GuardOptions`, `AuditConfig`, `AuditEvent`, `AuditRecorder`, `AuditSink`, `StoredAuditMeta` and `RouteAuditOption`.
 
 ### Zod 3.25
 
@@ -236,6 +237,71 @@ meter.createObservableGauge('pubsub_redis_subscriber_connected').addCallback((g)
 `streamLiveSnapshots`, `fnLivePatch` and `createBoundedEventQueue` are exported for custom streams.
 
 In tests, return `memoryTransport()` from the lazy `pubsub.transport` and assert on `transport.published()` instead of mocking bus modules.
+
+## `orpc-fn/audit`: opt-in audit logging
+
+No extra peers; `hashSensitiveValue` uses `node:crypto` (Node 20+, Bun, or Workers with `nodejs_compat`).
+
+Audit logging is opt-in at both the factory (`createFn({ audit })`) and route (`audit: true | { ... }`) levels. Factories that omit `createFn({ audit })` run no audit logic and keep existing `extras: () => ({ audit })` and `meta: defineMeta<{ audit?: boolean }>()` working unchanged; `'audit'` is reserved as a route option key, so custom guard keys cannot be named `audit`.
+
+```ts
+import { createFn } from 'orpc-fn'
+import { diffChanges, extractClientIp } from 'orpc-fn/audit'
+
+export const { fn, fnLive, createPubSub, shutdown } = createFn({
+  procedures: { public: publicProcedure, protected: protectedProcedure },
+  default: 'protected',
+  routePolicy: ({ name, procedure, audit }) => {
+    if (procedure === 'protected' && !audit)
+      throw new Error(`${name}: declare audit: true/{ ... } or audit: { enabled: false, reason }`)
+  },
+  audit: {
+    sink: async (events) => db.auditEvents.insertMany(events),
+    onError: (error, { phase, events, route }) => logger.error('audit failure', { phase, route: route.name, count: events.length, error }),
+    resolveActor: ({ context, contextReady }) =>
+      contextReady && 'user' in context && context.user
+        ? { actor: { id: context.user.id, type: 'user' }, tenantId: context.user.orgId }
+        : { id: 'anonymous', type: 'anonymous' },
+    resolveRequest: ({ request }) => ({
+      ip: extractClientIp(request?.headers, { trustProxy: true, remoteAddress: request?.remoteAddress }),
+      userAgent: request?.headers?.get('user-agent') ?? undefined
+    })
+  }
+})
+
+export const updateOrder = fn({
+  name: 'order.update',
+  input: z.object({ id: z.string(), status: z.string() }),
+  audit: {
+    action: 'order.updated',
+    onFailure: 'closed',
+    target: ({ input }) => ({ type: 'order', id: input.id })
+  },
+  handler: async ({ input, db, audit }) => {
+    return db.transaction(async (tx) => {
+      const before = await tx.order.find(input.id)
+      const after = await tx.order.update(input.id, { status: input.status })
+      audit.changes(diffChanges(before, after))
+      await audit.flush((events) => tx.auditOutbox.insertMany(events))
+      return after
+    })
+  }
+})
+```
+
+- **Routes and coverage.** Pass `audit: true` (uses `name` as `action`), `audit: { action?, target?, metadata?, captureInput?, onFailure?, nested? }`, `audit: false`, or `audit: { enabled: false, reason, auditDenials? }` on `fn`, `fnLive` (`live.audit` overrides the `subscribe` route; `fnLivePatch` works identically), `createPubSub` and `defineScopedChangeBus`. `readMeta(route).audit` and `routePolicy` receive the serializable `StoredAuditMeta` declaration.
+- **Denials.** When `createFn({ audit })` is configured, `auditDenials` defaults to `true`: access-control denials (`UNAUTHORIZED`, `FORBIDDEN`, or custom `auditDenials` predicate; see `isDeniedAuditError`) are audited even on routes that did not set `audit`, unless the route explicitly sets `audit: { enabled: false, auditDenials: false }`. `resolveActor` receives `contextReady` (builder middleware passed) while `AuditEvent.handlerStarted` records whether the handler itself was entered (separating middleware denials from guard denials). Declarative `target` and `metadata` selectors take `{ input, context }` and run only after builder middleware passes.
+- **Redaction.** `input` is omitted unless `captureInput: true`. By default, `input`, `changes`, and `metadata` are redacted with `DEFAULT_REDACTED_KEYS` (`password`, `token`, `secret`, `authorization`, `cookie`, etc.); pass `audit.redact` (e.g. `createRedactor(...)`) to customize.
+- **Handler recorder & transactional flush.** Handlers on an audit-enabled factory receive `audit`: `audit.target(...)`, `audit.changes(...)`, `audit.reason(...)`, `audit.metadata(...)`, `audit.emit(...)` (for correlated ad-hoc events), and `await audit.flush(txSink)` to write the primary event inside a database transaction. A custom `txSink` rejection always reports `phase: 'flush'` to `onError` and rethrows (even in `'open'` mode) so the transaction rolls back; reusing `flush()` on a transaction retry reuses the same `eventId`. If the handler or output validation fails after `flush()`, a `'failed'` event is written to the default sink with a fresh `eventId`.
+- **Failure policy & shutdown.** Default `onFailure: 'open'` reports failures across `'resolve' | 'redact' | 'beforeEmit' | 'sink' | 'flush' | 'shutdown'` to the mandatory `onError` hook without failing the procedure. `onFailure: 'closed'` (factory or route) rejects the call when writing the audit event fails, blocking unauthorized/unaudited reads and stream opens. Use `audit.flush(txSink)` when mutations need database rollback atomicity. `await shutdown()` drains live subscribers and already-admitted in-flight audited calls, then awaits `sink.flush?.()` and `sink.close?.()` (running `close` even if `flush` rejects).
+- **Nested calls, streams and channels.** Nested `call()` propagates `correlationId`, `channel`, incremented `depth`, and `parentEventId` / `rootEventId` pointing to the nearest and outermost audited ancestors (`nested: 'skip'` suppresses nested emission). Streaming routes (`fnLive`, `createPubSub`, `stream: true`, `eventIterator`) emit `streamPhase: 'open'` before the first item (blocking delivery on `'closed'` failure) and emit distinct-ID `streamPhase: 'revoked'` / `'error'` events linked via `parentEventId` on mid-stream revocation or failure. Entry adapters attribute `channel` automatically (`rpc`, `openapi`, `mcp`, `mastra`, `cli`, `internal`); rejections before a procedure starts (HTTP `context` returning a `Response`, MCP/Mastra/CLI context setup errors) stay app-owned.
+- **Helpers (`orpc-fn/audit`).** Exports `DEFAULT_REDACTED_KEYS`, `redact`, `createRedactor`, `hashSensitiveValue` (keyed HMAC-SHA256), `diffChanges` (diffs raw values first, then redacts with field/path context), `extractClientIp` (ignores forwarded headers unless `trustProxy: true`), `createMemoryAuditSink`, `createAuditManifest`, `createAuditManifestAsync`, `createAuditReport`, `renderAuditManifest` and `isDeniedAuditError`.
+- **CI coverage manifest (`orpc-fn audit-manifest`).** Lists every procedure's audit classification (`enabled`, `disabled`, `unset`) as deterministic JSON, resolving lazy routers:
+
+```sh
+orpc-fn audit-manifest src/router.ts#appRouter --out audit-manifest.json
+orpc-fn audit-manifest src/router.ts#appRouter --out audit-manifest.json --check  # CI: exit 1 when missing or stale
+```
 
 ## `orpc-fn/mastra`
 
