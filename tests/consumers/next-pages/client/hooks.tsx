@@ -23,7 +23,10 @@ export function useCreateCategory() {
 		orpc.productCategories.create.mutationOptions({
 			onSuccess: (category) => {
 				type _Category = Expect<
-					Equal<typeof category, { id: string; partnerId: string; name: string }>
+					Equal<
+						typeof category,
+						{ id: string; partnerId: string; name: string }
+					>
 				>
 				return queryClient.invalidateQueries({
 					queryKey: orpc.productCategories.key()
