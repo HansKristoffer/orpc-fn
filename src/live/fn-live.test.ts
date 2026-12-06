@@ -98,16 +98,6 @@ describe('fnLive inference', () => {
 		}>()
 	})
 
-	test('explicit output schema controls transformer return type', () => {
-		expectTypeOf<Outputs['listWithTransformer']>().toEqualTypeOf<{
-			items: { id: string }[]
-			totalItems: number
-		}>()
-		expectTypeOf<
-			AsyncIterableItem<Outputs['subscribeWithTransformer']>
-		>().toEqualTypeOf<Outputs['listWithTransformer']>()
-	})
-
 	test('publish accepts raw event schema only', () => {
 		type PublishEvent = Parameters<typeof liveList.publish>[0]
 		expectTypeOf<PublishEvent>().toEqualTypeOf<{

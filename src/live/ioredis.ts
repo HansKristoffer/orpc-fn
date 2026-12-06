@@ -60,7 +60,6 @@ export function ioredisTransport(
 			// 'end' means ioredis stopped reconnecting.
 			const onEnd = () =>
 				handlers.onLost(new Error('Redis subscriber connection ended'))
-			const ours = new Set<string>()
 			subscriber.on('ready', onReady)
 			subscriber.on('message', onMessage)
 			subscriber.on('error', onError)
@@ -69,31 +68,25 @@ export function ioredisTransport(
 				(subscriber as { options?: { autoResubscribe?: boolean } }).options
 					?.autoResubscribe !== false
 			return {
-				subscribe: (channel) => {
-					ours.add(channel)
-					return subscriber.subscribe(channel)
-				},
+				subscribe: (channel) => subscriber.subscribe(channel),
 				...(autoResubscribe
 					? {}
 					: {
 							resubscribe: (channel: string) => subscriber.subscribe(channel)
 						}),
-				unsubscribe: (channel) => {
-					ours.delete(channel)
-					return subscriber.unsubscribe(channel)
-				},
+				unsubscribe: (channel) => subscriber.unsubscribe(channel),
 				connected: () =>
 					subscriber.status === undefined || subscriber.status === 'ready',
-				close() {
+				close(channels) {
 					// Detach first: a given subscriber outlives this transport's use.
 					subscriber.off('ready', onReady)
 					subscriber.off('message', onMessage)
 					subscriber.off('end', onEnd)
 					if (owned) return subscriber.disconnect()
 					subscriber.off('error', onError)
-					if (ours.size > 0) {
+					if (channels.length > 0) {
 						return subscriber
-							.unsubscribe(...ours)
+							.unsubscribe(...channels)
 							.then(() => {})
 							.catch(() => {})
 					}

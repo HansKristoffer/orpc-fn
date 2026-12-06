@@ -42,7 +42,6 @@ export function bunRedisTransport(
 			const subscriber = await openSubscriber()
 			const dispatch: Listener = (message, channel) =>
 				handlers.onMessage(channel, message)
-			const ours = new Set<string>()
 			// Bun reconnects on its own but drops every subscription. Also fires on
 			// the first connect, when there is nothing to restore yet.
 			subscriber.onconnect = () => handlers.onReconnect()
@@ -51,10 +50,7 @@ export function bunRedisTransport(
 			subscriber.onclose = (error) =>
 				handlers.onLost(error ?? new Error('Redis subscriber closed'))
 			return {
-				subscribe: (channel) => {
-					ours.add(channel)
-					return subscriber.subscribe(channel, dispatch)
-				},
+				subscribe: (channel) => subscriber.subscribe(channel, dispatch),
 				// Bun keeps listeners across a reconnect and does not dedupe them, so
 				// clear the channel before adding its listener again. unsubscribe
 				// throws synchronously outside subscriber mode.
@@ -64,19 +60,16 @@ export function bunRedisTransport(
 						.catch(() => {})
 					return subscriber.subscribe(channel, dispatch)
 				},
-				unsubscribe: (channel) => {
-					ours.delete(channel)
-					return subscriber.unsubscribe(channel, dispatch)
-				},
+				unsubscribe: (channel) => subscriber.unsubscribe(channel, dispatch),
 				connected: () => subscriber.connected !== false,
-				close() {
+				close(channels) {
 					// No-ops, not null: Bun calls `onclose` without checking it.
 					subscriber.onconnect = () => {}
 					subscriber.onclose = () => {}
 					if (owned) return subscriber.close()
 					// A given subscriber stays open: remove only this transport's listeners.
 					return Promise.all(
-						[...ours].map((channel) =>
+						channels.map((channel) =>
 							Promise.resolve()
 								.then(() => subscriber.unsubscribe(channel, dispatch))
 								.catch(() => {})

@@ -56,6 +56,40 @@ test('failed startup never sends a snapshot; timeout and abort release local sub
 	await factory.shutdown()
 })
 
+test('a backlog entry outlasting the initialization timeout ends the replay, not just that entry', async () => {
+	const metrics: string[] = []
+	const factory = createFn({
+		procedures: { public: os },
+		default: 'public',
+		logger: () => quiet,
+		pubsub: {
+			transport: memoryTransport(),
+			initializationTimeoutMs: 20,
+			onMetric: (metric) => metrics.push(metric.type)
+		}
+	})
+	let hang = false
+	const feed = factory.createPubSub({
+		authFn: true,
+		name: 'slowReplay',
+		channel: 'slowReplay',
+		useBacklog: true,
+		inputSchema: z.object({}),
+		eventSchema: z.object({ n: z.number() }).refine(async () => {
+			if (hang) await new Promise(() => {})
+			return true
+		})
+	})
+	await feed.publish({ n: 1 })
+	hang = true
+	// The replay fails, so the raw stream (no overflow marker) ends on the gap;
+	// a timeout is not a malformed entry to skip and report.
+	const stream = await call(feed.subscribe, {})
+	expect((await stream.next()).done).toBe(true)
+	expect(metrics).not.toContain('parseError')
+	await factory.shutdown()
+})
+
 test('events present in both replay and live buffers are delivered once', async () => {
 	const memory = memoryTransport()
 	const started = deferred<void>()

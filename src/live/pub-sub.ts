@@ -22,7 +22,9 @@ import type {
 import { decodeMessage, encodePayload } from './codec.js'
 import {
 	createZodParser,
+	InitializationTimeoutError,
 	LIVE_GAP,
+	nonNegative,
 	positiveInteger,
 	safely,
 	waitFor
@@ -352,15 +354,6 @@ export function createBoundedEventQueue<T>(opts: {
 	// episode, so identity is the exact "is this the pending marker?" test.
 	let pendingOverflowMarker: T | null = null
 
-	const reportDepth = (depth: number) => {
-		if (!onDepth) return
-		try {
-			onDepth(depth)
-		} catch {
-			/* Observability must not disrupt delivery. */
-		}
-	}
-
 	const pushBack = (value: T) => {
 		if (size === bufCap && bufCap < capacity) {
 			const nextCap = Math.min(capacity, bufCap * 2)
@@ -383,7 +376,7 @@ export function createBoundedEventQueue<T>(opts: {
 		enqueue(data: T): void {
 			if (size < capacity) {
 				pushBack(data)
-				if (onDepth) reportDepth(size)
+				if (onDepth) safely(onDepth, size)
 				return
 			}
 			try {
@@ -425,19 +418,19 @@ export function createBoundedEventQueue<T>(opts: {
 				}
 				pushBack(data)
 			} finally {
-				if (onDepth) reportDepth(size)
+				if (onDepth) safely(onDepth, size)
 			}
 		},
 		dequeue(): T | undefined {
 			if (size === 0) {
-				if (onDepth) reportDepth(0)
+				if (onDepth) safely(onDepth, 0)
 				return undefined
 			}
 			const next = items[head] as T
 			items[head] = undefined
 			head = (head + 1) % bufCap
 			size--
-			if (onDepth) reportDepth(size)
+			if (onDepth) safely(onDepth, size)
 			if (next === pendingOverflowMarker) {
 				pendingOverflowMarker = null
 			}
@@ -488,7 +481,7 @@ export function createSubscriberDelivery<T>(options: {
 				}
 			: {}),
 		onDrop,
-		...(onDepth ? { onDepth } : {})
+		...(onDepth && { onDepth })
 	})
 	let closed = false
 	let failure: unknown
@@ -514,7 +507,7 @@ export function createSubscriberDelivery<T>(options: {
 						const accepted = isPromiseLike(raw) ? await raw : raw
 						if (!accepted) continue
 					} catch (error) {
-						safely(() => onFilterError(error))
+						safely(onFilterError, error)
 						continue
 					}
 					if (closed) break
@@ -547,7 +540,7 @@ export function createSubscriberDelivery<T>(options: {
 			if (closed) return
 			failure = error
 			closed = true
-			if (onDepth) safely(() => onDepth(0))
+			if (onDepth) safely(onDepth, 0)
 			if (waiting) {
 				const resolve = waiting
 				waiting = null
@@ -577,6 +570,8 @@ function getResubscribeDelayMs(attempt: number): number {
 }
 
 type Input = Record<string, unknown>
+
+type QueueStage = 'ingress' | 'replay' | 'delivery'
 
 type LocalSubscriber = {
 	isActive: () => boolean
@@ -617,21 +612,22 @@ export type ChannelOptions = PublisherConfig &
 		overflowMarker?: (input: Input) => unknown
 	}
 
+type OpenOptions = {
+	input: Input
+	context: unknown
+	signal: AbortSignal | undefined
+	recoverGaps?: boolean
+	/** An in-process reader: no `authFn`, no maximum age. */
+	server?: boolean
+}
+
 /** @internal */
 export type Channel = {
 	/** Authorize and subscribe; resolves once events can be delivered. */
-	open: (options: {
-		input: Input
-		context: unknown
-		signal: AbortSignal | undefined
-		recoverGaps?: boolean
-		/** An in-process reader: no `authFn`, no maximum age. */
-		server?: boolean
-	}) => Promise<LiveSubscription>
+	open: (options: OpenOptions) => Promise<LiveSubscription>
 	publish: (data: unknown) => Promise<void>
 	publishMany: (items: readonly unknown[]) => Promise<void>
 	readBacklog: (event: Input) => Promise<unknown[]>
-	getChannelName: (params: Input, context?: unknown) => string
 	getSubscriptionChannelName: (params: {
 		input: Input
 		context: unknown
@@ -652,6 +648,39 @@ const resolveChannel = (
 		: channel.subscribe({ input: params, context })
 }
 
+/**
+ * @internal The body of a subscribe route. Opens on the first read, so a
+ * stream nobody reads holds nothing. The stream counts as opened for audit
+ * only once the subscription is live and `start` (fnLive's snapshot), when
+ * given, has succeeded; it is always closed at the end.
+ */
+export async function* streamSubscription(
+	audit: AuditInvocationHandle | undefined,
+	open: () => Promise<LiveSubscription>,
+	/** What to stream instead of the subscription's own events. */
+	start?: (
+		subscription: LiveSubscription
+	) => Promise<AsyncGenerator<unknown, void, unknown>>
+): AsyncGenerator<unknown, void, unknown> {
+	const subscription = await open()
+	try {
+		if (!subscription.isClosed()) {
+			const events = start ? await start(subscription) : subscription.events
+			if (!subscription.isClosed()) {
+				if (audit) {
+					await audit.markStreamOpened()
+					if (subscription.isClosed()) return
+				}
+				yield* events
+				return
+			}
+		}
+		audit?.suppressStreamOpen()
+	} finally {
+		subscription.close()
+	}
+}
+
 /** @internal */
 export function createLiveRuntime(options: LiveRuntimeOptions) {
 	const { tracing, createLogger } = options
@@ -659,8 +688,13 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 	let terminated = false
 	let shutdownPromise: Promise<void> | undefined
 	const releases = new Set<Promise<void>>()
-	const pendingInitialization = new Set<() => void>()
-	const pendingOpens = new Set<Promise<LiveSubscription>>()
+	// Opens still in flight, with the function that stops their initialization.
+	const opening = new Map<Promise<LiveSubscription>, () => void>()
+	// Deploy drain: every open subscription registers its close here. On
+	// SIGTERM the app ends them deliberately instead of letting the socket die
+	// with the process: the generator returns, oRPC closes the SSE response and
+	// the client's backoff reconnects to the new deployment.
+	const activeSubscriberCleanups = new Set<() => void>()
 	const defaultMaxQueue = positiveInteger(
 		options.pubsub?.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE,
 		'maxQueueSize'
@@ -683,14 +717,36 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			: positiveInteger(options.pubsub.maxStreamAgeMs, 'maxStreamAgeMs')
 	const onMetric = options.pubsub?.onMetric
 	const onDropGlobal = options.pubsub?.onDrop
-	const metric = (event: PubSubMetric) => {
-		if (!onMetric) return
-		try {
-			onMetric(event)
-		} catch {
-			/* Observability must not disrupt delivery. */
+
+	/** `onMetric` and `onDrop` for one definition's channel. */
+	const createReporter = (name: string, channel: string) => {
+		const queue = (stage: QueueStage, depth: number, limit: number) => {
+			if (onMetric)
+				safely(onMetric, { type: 'queue', stage, depth, limit, name, channel })
+		}
+		return {
+			queue,
+			/** A queue's `onDepth`, left out without `onMetric` so the queue skips it. */
+			depthOption: (
+				stage: QueueStage,
+				limit: number
+			): { onDepth?: (depth: number) => void } =>
+				onMetric ? { onDepth: (depth) => queue(stage, depth, limit) } : {},
+			drop: (stage: QueueStage) => {
+				if (onMetric)
+					safely(onMetric, { type: 'drop', stage, count: 1, name, channel })
+				if (onDropGlobal) safely(() => onDropGlobal(1, { name, channel }))
+			},
+			parseError: (stage: 'ingress' | 'replay', error: unknown) => {
+				if (onMetric)
+					safely(onMetric, { type: 'parseError', stage, error, name, channel })
+			},
+			reconnect: () => {
+				if (onMetric) safely(onMetric, { type: 'reconnect', name, channel })
+			}
 		}
 	}
+
 	const namespace = options.pubsub?.namespace
 	const qualify = (name: string) => (namespace ? `${namespace}:${name}` : name)
 	const assertOpen = () => {
@@ -709,12 +765,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		releases.add(task)
 		void task.finally(() => releases.delete(task))
 	}
-
-	// Deploy drain: every open subscription registers its close here. On
-	// SIGTERM the app ends them deliberately instead of letting the socket die
-	// with the process: the generator returns, oRPC closes the SSE response and
-	// the client's backoff reconnects to the new deployment.
-	const activeSubscriberCleanups = new Set<() => void>()
 
 	let transport: PubSubTransport | undefined
 	const requireTransport = () => {
@@ -833,10 +883,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		name: string
 		maxIngress: number
 	}) {
-		const { parseEvent } = config
+		const { parseEvent, maxIngress } = config
 		const hubs = new Map<string, Hub>()
 
 		const createHub = (channel: string): Hub => {
+			const report = createReporter(config.name, channel)
 			const subscribers = new Set<LocalSubscriber>()
 			let closed = false
 			let unsubscribe: (() => Promise<void>) | null = null
@@ -862,33 +913,17 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					}
 				}
 			}
+			const reconnected = () => {
+				report.reconnect()
+				notifyGap()
+			}
 
 			let parsing = false
 			const ingress = createBoundedEventQueue<string>({
-				maxSize: config.maxIngress,
-				...(onMetric
-					? {
-							onDepth: (depth: number) =>
-								metric({
-									type: 'queue',
-									stage: 'ingress',
-									depth,
-									limit: config.maxIngress,
-									name: config.name,
-									channel
-								})
-						}
-					: {}),
+				maxSize: maxIngress,
+				...report.depthOption('ingress', maxIngress),
 				onDrop: () => {
-					metric({
-						type: 'drop',
-						stage: 'ingress',
-						count: 1,
-						name: config.name,
-						channel
-					})
-					if (onDropGlobal)
-						safely(() => onDropGlobal(1, { name: config.name, channel }))
+					report.drop('ingress')
 					notifyGap()
 				}
 			})
@@ -922,13 +957,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 								await Promise.resolve()
 							}
 						} catch (error) {
-							metric({
-								type: 'parseError',
-								stage: 'ingress',
-								error,
-								name: config.name,
-								channel
-							})
+							report.parseError('ingress', error)
 							logger.warn('pubsub.message_dropped', {
 								channel,
 								...errorAttributes(error)
@@ -939,7 +968,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					parsing = false
 				}
 			}
-			const release = releaseTransport
 
 			const scheduleResubscribe = (reason: string) => {
 				if (closed || timer) return
@@ -954,7 +982,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				timer = setTimeout(() => {
 					timer = null
 					if (closed) return
-					release(unsubscribe)
+					releaseTransport(unsubscribe)
 					unsubscribe = null
 					void connect()
 				}, delayMs)
@@ -982,19 +1010,14 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						},
 						{
 							onReconnect: () => {
-								if (closed) return
-								metric({ type: 'reconnect', name: config.name, channel })
-								notifyGap()
+								if (!closed) reconnected()
 							}
 						}
 					)
-					if (closed) return release(next)
+					if (closed) return releaseTransport(next)
 					unsubscribe = next
 					connected = true
-					if (connectedOnce) {
-						metric({ type: 'reconnect', name: config.name, channel })
-						notifyGap()
-					}
+					if (connectedOnce) reconnected()
 					connectedOnce = true
 					markReady()
 					attempt = 0
@@ -1036,18 +1059,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				close: () => {
 					closed = true
 					parsedBacklog.clear()
-					metric({
-						type: 'queue',
-						stage: 'ingress',
-						depth: 0,
-						limit: config.maxIngress,
-						name: config.name,
-						channel
-					})
+					report.queue('ingress', 0, maxIngress)
 					if (timer) clearTimeout(timer)
 					timer = null
 					markReady()
-					release(unsubscribe)
+					releaseTransport(unsubscribe)
 					unsubscribe = null
 				}
 			}
@@ -1114,16 +1130,18 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			maxIngress
 		})
 
-		const openInternal: Channel['open'] = async ({
-			input,
-			context,
-			signal,
-			recoverGaps = false,
-			server = false
-		}) => {
+		const openInternal = async (
+			{
+				input,
+				context,
+				signal,
+				recoverGaps = false,
+				server = false
+			}: OpenOptions,
+			initializing: AbortController
+		): Promise<LiveSubscription> => {
 			assertOpen()
 			signal?.throwIfAborted()
-			const initializing = new AbortController()
 			requireTransport()
 			const channelName = getChannelName(input, context)
 			const startTime = performance.now()
@@ -1133,19 +1151,9 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				'pubsub.name': name
 			})
 			const subscriberLogger = createLogger('pubsub', span)
-			const cancelInitialization = () =>
-				initializing.abort(
-					signal?.reason ?? new Error('Subscription initialization stopped')
-				)
-			pendingInitialization.add(cancelInitialization)
-			signal?.addEventListener('abort', cancelInitialization, { once: true })
-			const finishInitialization = () => {
-				pendingInitialization.delete(cancelInitialization)
-				signal?.removeEventListener('abort', cancelInitialization)
-			}
 
-			try {
-				if (!server && authFn !== undefined && authFn !== true) {
+			if (!server && authFn !== undefined && authFn !== true) {
+				try {
 					const rawAuth = authFn({ input, context, ctx: context })
 					const allowed = isPromiseLike(rawAuth)
 						? await waitFor(
@@ -1159,72 +1167,59 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							message: 'You do not have access to this subscription'
 						})
 					}
+				} catch (error) {
+					tracing.end(span, error)
+					throw error
 				}
-			} catch (error) {
-				finishInitialization()
-				tracing.end(span, error)
-				throw error
 			}
 
 			subscriberLogger.debug('pubsub.subscribing', { channel: channelName })
 
+			const report = createReporter(name, channelName)
 			let messageCount = 0
 			let droppedCount = 0
 			let closed = false
 			let ageTimer: ReturnType<typeof setTimeout> | undefined
-			let closeRef = (..._error: [] | [unknown]) => {}
+			// What stands in for lost events: fnLive reloads its snapshot, a raw
+			// stream gets the app's marker or, without one, fails.
+			const lossMarker: (() => unknown) | undefined = recoverGaps
+				? () => LIVE_GAP
+				: overflowMarker && (() => overflowMarker(input))
+			const lostEvents = (message: string) =>
+				new ORPCError('SERVICE_UNAVAILABLE', { message })
 			const delivery = createSubscriberDelivery<unknown>({
 				maxSize: maxQueue,
-				...(onMetric
-					? {
-							onDepth: (depth: number) =>
-								metric({
-									type: 'queue',
-									stage: 'delivery',
-									depth,
-									limit: maxQueue,
-									name,
-									channel: channelName
-								})
-						}
-					: {}),
-				accept:
-					filterFn &&
-					((data) => (data === LIVE_GAP ? true : filterFn({ input, data }))),
-				overflowMarker: recoverGaps
-					? () => LIVE_GAP
-					: overflowMarker && (() => overflowMarker(input)),
+				...report.depthOption('delivery', maxQueue),
+				accept: filterFn && ((data) => filterFn({ input, data })),
+				overflowMarker: lossMarker,
 				onFilterError: (error) =>
 					subscriberLogger.error('Error processing message', {
 						error: errorMessageOf(error)
 					}),
 				onDrop: () => {
 					droppedCount++
-					metric({
-						type: 'drop',
-						stage: 'delivery',
-						count: 1,
-						name,
-						channel: channelName
-					})
-					if (onDropGlobal)
-						safely(() => onDropGlobal(1, { name, channel: channelName }))
-					if (!recoverGaps && !overflowMarker)
+					report.drop('delivery')
+					if (!lossMarker)
 						queueMicrotask(() =>
-							closeRef(
-								new ORPCError('SERVICE_UNAVAILABLE', {
-									message: 'Subscription queue overflow; reconnect and resync'
-								})
+							close(
+								lostEvents('Subscription queue overflow; reconnect and resync')
 							)
 						)
 				},
-				onClose: () => closeRef()
+				onClose: () => close()
 			})
 
-			let replaying: Array<{ data: unknown; id: string | undefined }> | null =
-				useBacklog ? [] : null
-			let replayHead = 0
+			// Live events wait here while the backlog replays.
 			let replayGap = false
+			let replay = useBacklog
+				? createBoundedEventQueue<{ data: unknown; id: string | undefined }>({
+						maxSize: maxReplay,
+						onDrop: () => {
+							replayGap = true
+							report.drop('replay')
+						}
+					})
+				: null
 			// Overlap exists only between the backlog and live events that arrive
 			// while it replays, so ids are recorded only then: at most twice
 			// `maxReplay`, and nothing at all without a backlog.
@@ -1232,63 +1227,30 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			const dedupe = (id: string | undefined) => {
 				if (!id || !seen) return false
 				if (seen.has(id)) return true
-				if (replaying) seen.add(id)
+				if (replay) seen.add(id)
 				return false
 			}
 			const push = (data: unknown, id?: string) => {
 				messageCount++
-				if (replaying) {
-					if (replaying.length - replayHead >= maxReplay) {
-						replayHead++
-						if (replayHead >= maxReplay && replayHead * 2 >= replaying.length) {
-							replaying = replaying.slice(replayHead)
-							replayHead = 0
-						}
-						replayGap = true
-						metric({
-							type: 'drop',
-							stage: 'replay',
-							count: 1,
-							name,
-							channel: channelName
-						})
-						if (onDropGlobal)
-							safely(() => onDropGlobal(1, { name, channel: channelName }))
-					}
-					replaying.push({ data, id })
-					if (onMetric) {
-						metric({
-							type: 'queue',
-							stage: 'replay',
-							depth: replaying.length - replayHead,
-							limit: maxReplay,
-							name,
-							channel: channelName
-						})
-					}
+				if (replay) {
+					replay.enqueue({ data, id })
+					report.queue('replay', replay.length, maxReplay)
 				} else if (!dedupe(id)) delivery.push(data)
 			}
 			const gap = () => {
-				if (replaying) {
-					replayGap = true
-					return
-				}
-				if (recoverGaps) delivery.push(LIVE_GAP)
-				else if (overflowMarker) {
-					const marker = overflowMarker(input)
+				if (replay) replayGap = true
+				else if (!lossMarker)
+					close(lostEvents('Subscription lost events; reconnect and resync'))
+				else {
+					const marker = lossMarker()
 					if (marker !== null) delivery.push(marker, true)
-				} else
-					close(
-						new ORPCError('SERVICE_UNAVAILABLE', {
-							message: 'Subscription lost events; reconnect and resync'
-						})
-					)
+				}
 			}
 
 			// The one way a subscription ends, whatever ends it: abort, drain, the
 			// stream finishing, or `close()`. Releases everything at once, even
 			// while the stream is parked or not yet read.
-			const close = (...error: [] | [unknown]) => {
+			function close(...error: [] | [unknown]) {
 				if (closed) return
 				closed = true
 				clearTimeout(ageTimer)
@@ -1309,7 +1271,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					durationMs: Math.round(durationMs)
 				})
 			}
-			closeRef = close
 			const stop = () => close()
 			const local = addLocalSubscriber(channelName, {
 				isActive: () => !closed,
@@ -1325,82 +1286,64 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				;(ageTimer as { unref?: () => void }).unref?.()
 			}
 
-			try {
-				await waitFor(local.ready, initializationTimeout, initializing.signal)
-				if (replaying && !closed) {
-					try {
-						const items = await waitFor(
-							local.readBacklog(),
-							initializationTimeout,
-							initializing.signal
-						)
-						span?.setAttribute('pubsub.backlog_count', items.length)
-						const startIdx = Math.max(0, items.length - maxReplay)
-						const cache = local.parsedBacklog
-						const maxCacheSize = maxReplay * 2
-						for (let i = startIdx; i < items.length; i++) {
-							if (closed || initializing.signal.aborted) break
-							const raw = items[i]!
-							const cached = cache.get(raw)
-							if (cached !== undefined) {
-								if (dedupe(cached.id)) continue
-								messageCount++
-								delivery.push(cached.parsed)
-								continue
-							}
-							let message: { id: string | undefined; value: unknown }
-							try {
-								message = decodeMessage(raw)
-							} catch (error) {
-								metric({
-									type: 'parseError',
-									stage: 'replay',
-									error,
-									name,
-									channel: channelName
-								})
-								continue
-							}
+			const replayBacklog = async () => {
+				const items = await waitFor(
+					local.readBacklog(),
+					initializationTimeout,
+					initializing.signal
+				)
+				span?.setAttribute('pubsub.backlog_count', items.length)
+				const cache = local.parsedBacklog
+				for (
+					let i = Math.max(0, items.length - maxReplay);
+					i < items.length;
+					i++
+				) {
+					if (closed || initializing.signal.aborted) break
+					const raw = items[i]!
+					let entry = cache.get(raw)
+					if (entry === undefined) {
+						try {
+							const message = decodeMessage(raw)
 							if (dedupe(message.id)) continue
-							let parsed: unknown
-							try {
-								const maybeParsed = parseEvent(message.value)
-								parsed = isPromiseLike(maybeParsed)
+							const parsed = parseEvent(message.value)
+							entry = {
+								id: message.id,
+								parsed: isPromiseLike(parsed)
 									? await waitFor(
-											Promise.resolve(maybeParsed),
+											Promise.resolve(parsed),
 											initializationTimeout,
 											initializing.signal
 										)
-									: maybeParsed
-							} catch (error) {
-								if (
-									closed ||
-									initializing.signal.aborted ||
-									(error instanceof Error &&
-										error.message ===
-											'orpc-fn: subscription initialization timed out')
-								) {
-									throw error
-								}
-								metric({
-									type: 'parseError',
-									stage: 'replay',
-									error,
-									name,
-									channel: channelName
-								})
-								/* Malformed backlog entries are skipped. */
-								continue
+									: parsed
 							}
-							if (cache.size >= maxCacheSize) {
-								const oldest = cache.keys().next().value
-								if (oldest !== undefined) cache.delete(oldest)
-							}
-							cache.set(raw, { id: message.id, parsed })
-							messageCount++
-							delivery.push(parsed)
+						} catch (error) {
+							if (
+								closed ||
+								initializing.signal.aborted ||
+								error instanceof InitializationTimeoutError
+							)
+								throw error
+							report.parseError('replay', error)
+							continue
 						}
-						if (items.length > maxReplay) replayGap = true
+						if (cache.size >= maxReplay * 2) {
+							const oldest = cache.keys().next().value
+							if (oldest !== undefined) cache.delete(oldest)
+						}
+						cache.set(raw, entry)
+					} else if (dedupe(entry.id)) continue
+					messageCount++
+					delivery.push(entry.parsed)
+				}
+				if (items.length > maxReplay) replayGap = true
+			}
+
+			try {
+				await waitFor(local.ready, initializationTimeout, initializing.signal)
+				if (replay && !closed) {
+					try {
+						await replayBacklog()
 					} catch (error) {
 						if (closed || initializing.signal.aborted) throw error
 						replayGap = true
@@ -1410,20 +1353,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						})
 					}
 				}
-				if (replaying) {
-					for (let i = replayHead; i < replaying.length; i++) {
-						const entry = replaying[i]!
+				if (replay) {
+					for (let entry = replay.dequeue(); entry; entry = replay.dequeue())
 						if (!dedupe(entry.id)) delivery.push(entry.data)
-					}
-					replaying = null
-					metric({
-						type: 'queue',
-						stage: 'replay',
-						depth: 0,
-						limit: maxReplay,
-						name,
-						channel: channelName
-					})
+					replay = null
+					report.queue('replay', 0, maxReplay)
 				}
 				if (replayGap && !closed) gap()
 			} catch (error) {
@@ -1434,8 +1368,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						cause: error
 					})
 				}
-			} finally {
-				finishInitialization()
 			}
 
 			// Wrap `delivery.events` directly with `onStreamEnd` so `.return()` before
@@ -1462,25 +1394,27 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						isPromiseLike(maybeParsed) ? await maybeParsed : maybeParsed
 					)
 				} catch (error) {
-					metric({
-						type: 'parseError',
-						stage: 'replay',
-						error,
-						name,
-						channel: channelName
-					})
+					createReporter(name, channelName).parseError('replay', error)
 				}
 			}
 			return events
 		}
 
 		const open: Channel['open'] = (params) => {
-			const task = openInternal(params)
-			pendingOpens.add(task)
-			void task.then(
-				() => pendingOpens.delete(task),
-				() => pendingOpens.delete(task)
-			)
+			const initializing = new AbortController()
+			const { signal } = params
+			const stopInitializing = () =>
+				initializing.abort(
+					signal?.reason ?? new Error('Subscription initialization stopped')
+				)
+			signal?.addEventListener('abort', stopInitializing, { once: true })
+			const task = openInternal(params, initializing)
+			opening.set(task, stopInitializing)
+			const settle = () => {
+				opening.delete(task)
+				signal?.removeEventListener('abort', stopInitializing)
+			}
+			void task.then(settle, settle)
 			return task
 		}
 		return {
@@ -1488,7 +1422,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			publish,
 			publishMany,
 			readBacklog,
-			getChannelName,
 			getSubscriptionChannelName: ({ input, context }) =>
 				getChannelName(input, context),
 			getPublishChannelName: getPublishChannel
@@ -1535,7 +1468,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			method: 'GET',
 			input: inputSchema,
 			summary: pubsubOptions.summary ?? `Subscribe to ${name}`,
-			handler: async function* ({
+			handler: ({
 				input,
 				context,
 				signal
@@ -1543,23 +1476,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				input: Input
 				context: unknown
 				signal: AbortSignal | undefined
-			}) {
-				const auditHandle = options.auditOf?.(context)
-				const sub = await channel.open({ input, context, signal })
-				try {
-					if (sub.isClosed()) {
-						auditHandle?.suppressStreamOpen()
-						return
-					}
-					if (auditHandle) {
-						await auditHandle.markStreamOpened()
-						if (sub.isClosed()) return
-					}
-					yield* sub.events
-				} finally {
-					sub.close()
-				}
-			}
+			}) =>
+				streamSubscription(options.auditOf?.(context), () =>
+					channel.open({ input, context, signal })
+				)
 		})
 
 		return {
@@ -1598,10 +1518,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		shutdown: () => {
 			if (shutdownPromise) return shutdownPromise
 			terminated = true
-			for (const cancel of [...pendingInitialization]) safely(cancel)
+			for (const stopInitializing of [...opening.values()])
+				safely(stopInitializing)
 			for (const cleanup of [...activeSubscriberCleanups]) safely(cleanup)
 			shutdownPromise = (async () => {
-				await Promise.allSettled([...pendingOpens])
+				await Promise.allSettled([...opening.keys()])
 				await Promise.all([...releases])
 				if (options.pubsub?.ownsTransport) await transport?.close?.()
 			})()
@@ -1632,8 +1553,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				return cleanups.length
 			}
 			const { overMs } = drain
-			if (!Number.isFinite(overMs) || overMs < 0)
-				throw new RangeError('orpc-fn: overMs must be finite and nonnegative')
+			nonNegative(overMs, 'overMs')
 			const step = overMs / Math.max(1, cleanups.length - 1)
 			return (async () => {
 				let closedCount = 0
