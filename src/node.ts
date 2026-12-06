@@ -1,11 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AnyRouter, InferRouterInitialContext } from '@orpc/server'
 import { RPCHandler } from '@orpc/server/node'
-import {
-	sendWebResponse,
-	toWebHeaders,
-	withNodeCompression
-} from './http/node.js'
+import { nodeResponse, sendWebResponse, toWebHeaders } from './http/node.js'
 import {
 	type BaseContext,
 	type ContextFactory,
@@ -113,7 +109,6 @@ export function createNodeHandler<R extends AnyRouter>(
 	if (!options.rpcPrefix && !options.openapi)
 		throw new TypeError('orpc-fn: createNodeHandler needs rpcPrefix or openapi')
 	type C = InferRouterInitialContext<R>
-	const compress = options.compress ?? true
 	const mounts = createMounts<R, Handler<C>>(options, {
 		rpc: (router, { eventStream, ...handlerOptions }) =>
 			new RPCHandler<C>(router, {
@@ -149,7 +144,10 @@ export function createNodeHandler<R extends AnyRouter>(
 					req,
 					toWebHeaders(req.headers),
 					queueMs(req),
-					req.socket?.remoteAddress
+					{
+						remoteAddress: req.socket?.remoteAddress,
+						response: nodeResponse(res)
+					}
 				)
 				if (context instanceof Response)
 					return await sendWebResponse(res, context)
@@ -158,12 +156,10 @@ export function createNodeHandler<R extends AnyRouter>(
 					const mount = mounts[i]!
 					if (i > firstMatch && !mount.matches(path)) continue
 					const handler = await mount.handler()
-					const handle = () =>
-						handler.handle(req, res, { prefix: mount.prefix, context })
-					const { matched } = compress
-						? // HTTP/2 compatibility responses have the same write methods.
-							await withNodeCompression(req, res, handle)
-						: await handle()
+					const { matched } = await handler.handle(req, res, {
+						prefix: mount.prefix,
+						context
+					})
 					if (matched) return
 				}
 			}

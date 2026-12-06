@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { ORPCError, os } from '@orpc/server'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { captureStreamingBatch } from '../tests/batch.js'
+import { captureBatch } from '../tests/batch.js'
 import { createRouter, fn, quiet, user } from '../tests/fixture.js'
 import {
 	formatServerTiming,
@@ -284,7 +284,7 @@ describe('mountOrpc compression', () => {
 		})
 	})
 	const gzip = { 'accept-encoding': 'gzip, deflate' }
-	const batch = captureStreamingBatch(['fast', 'slow'])
+	const batch = captureBatch(['fast', 'slow'])
 	const batchRequest = async (headers: Record<string, string> = gzip) => {
 		const { path, headers: batchHeaders, body } = await batch
 		return new Request(`http://localhost${path}`, {

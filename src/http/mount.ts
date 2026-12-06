@@ -1,6 +1,6 @@
 // Shared by orpc-fn/fetch, orpc-fn/node and orpc-fn/hono: the options, the
-// per-request context and the oRPC handler wiring. Each adapter only adds its
-// runtime's handler classes and response compression.
+// per-request context, the oRPC handler wiring and response compression.
+// Each adapter only adds its runtime's handler classes.
 import type {
 	OpenAPIDocument,
 	OpenAPIGeneratorGenerateOptions,
@@ -38,9 +38,10 @@ import {
 	isExpectedWithStatusMap
 } from '../expected-client-error.js'
 import {
-	fitsUnderBytes,
+	compressResponse,
 	hasHeaderToken,
-	MIN_COMPRESS_BYTES
+	type NodeResponse,
+	negotiateEncoding
 } from './compression.js'
 import { allOf, type ProcedureFilter } from '../meta.js'
 import type { OpenApiComponents } from '../openapi.js'
@@ -245,8 +246,8 @@ export type HandlerConfig<R extends AnyRouter> = {
 	/** Add a Server-Timing header from the request timing. Default: true */
 	serverTiming?: boolean
 	/**
-	 * Compress JSON responses and batch event streams (brotli or gzip, as the
-	 * client accepts), flushing after every batch result. Other event streams
+	 * Compress JSON responses and batches (brotli or gzip, as the client
+	 * accepts), flushing a streamed batch after every result. Event streams
 	 * are left alone. Default: true
 	 */
 	compress?: boolean
@@ -393,8 +394,7 @@ type MountRequest = {
 	correlationId?: string
 	/** Set when the body exceeded `maxBodySize` (see {@link bodyLimitPlugin}). */
 	bodyTooLarge?: boolean
-	/** Set when a JSON body is guaranteed below `MIN_COMPRESS_BYTES`. */
-	skipCompression?: boolean
+	node?: NodeResponse
 	/** The procedure matched before the body was read, for a per-procedure limit. */
 	bodyLimitFor?: BodyLimitRequest
 }
@@ -403,11 +403,6 @@ const mountRequestOf = (context: Context): MountRequest | undefined =>
 	(context as Record<symbol, unknown>)[MOUNT_REQUEST] as
 		| MountRequest
 		| undefined
-
-/** Whether `mountPlugin` already proved this response is too small to compress. */
-export function shouldSkipCompression(context: Context): boolean {
-	return mountRequestOf(context)?.skipCompression === true
-}
 
 /**
  * Builds the context for one request: the base context, the app's factory
@@ -419,7 +414,10 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 	request: Arg,
 	rawHeaders: Headers,
 	queueMs: number | undefined,
-	remoteAddress?: string
+	node?: {
+		remoteAddress: string | undefined
+		response: NodeResponse
+	}
 ): Promise<InferRouterInitialContext<R> | Response> {
 	const timing: RequestTiming = {}
 	if (queueMs !== undefined) timing.queue_ms = Math.round(queueMs * 100) / 100
@@ -433,11 +431,11 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 		calls: 0,
 		running: newOverlap()
 	}
-	const mountRequest: MountRequest = {
-		started,
-		timing,
-		headers,
-		...(remoteAddress !== undefined ? { remoteAddress } : {})
+	const mountRequest: MountRequest = { started, timing, headers }
+	if (node) {
+		if (node.remoteAddress !== undefined)
+			mountRequest.remoteAddress = node.remoteAddress
+		mountRequest.node = node.response
 	}
 	if (!options.context) {
 		return {
@@ -493,6 +491,9 @@ function formatFirstResult(firstMs: number, queueMs: number | undefined) {
 		: `${first}, queue;dur=${queueMs.toFixed(2)}`
 }
 
+const flattenHeader = (value: string | string[] | undefined) =>
+	typeof value === 'object' ? value.join(', ') : value
+
 function exposeHeader(
 	existing: string | string[] | undefined,
 	name: string
@@ -505,13 +506,16 @@ function exposeHeader(
 }
 
 /**
- * Adds Server-Timing to the final response, and for SSE disables proxy
+ * Adds Server-Timing to the final response, for SSE disables proxy
  * buffering so keep-alive comments reach the edge (empty `:` lines are
- * otherwise easy for nginx/Fastly to hold until an idle kill). It works on
- * oRPC's standard response, before any runtime writes it.
+ * otherwise easy for nginx/Fastly to hold until an idle kill), and
+ * compresses it. It works on oRPC's standard response, before any runtime
+ * writes it, so both runtimes and every handler (RPC, OpenAPI, the docs)
+ * share it.
  */
 function mountPlugin<T extends Context>(
 	serverTiming: boolean,
+	compress: boolean,
 	statusMap: Record<string, number> | undefined
 ): Plugin<T> {
 	return {
@@ -527,59 +531,46 @@ function mountPlugin<T extends Context>(
 				if (!result.matched) return result
 
 				const request = mountRequestOf(interceptor.context)
-				const response = request?.bodyTooLarge
+				let response = request?.bodyTooLarge
 					? bodyTooLargeResponse(result.response, statusMap)
 					: result.response
 				const isSse = isEventIterator(response.body)
-				if (
-					request &&
-					!isSse &&
-					response.body !== undefined &&
-					!(response.body instanceof ReadableStream) &&
-					!(response.body instanceof Blob) &&
-					!(response.body instanceof FormData) &&
-					!(response.body instanceof URLSearchParams) &&
-					fitsUnderBytes(response.body, MIN_COMPRESS_BYTES - 1)
-				) {
-					request.skipCompression = true
-				}
-				const addTiming = serverTiming && request !== undefined
-				if (!addTiming && !isSse) {
-					return response === result.response
-						? result
-						: { matched: true, response }
-				}
-
-				const headers = { ...response.headers }
-				if (addTiming) {
-					const invocation = (interceptor.context as Record<symbol, unknown>)[
-						REQUEST_TIMING
-					] as InvocationTiming | undefined
-					const elapsed = performance.now() - request.started
-					if (isStreamedBatch(interceptor, response)) {
-						// Its calls are still running: only what is already final.
-						headers['server-timing'] = formatFirstResult(
-							elapsed,
-							request.timing.queue_ms
+				if ((serverTiming && request) || isSse) {
+					const headers = { ...response.headers }
+					if (serverTiming && request) {
+						const invocation = (interceptor.context as Record<symbol, unknown>)[
+							REQUEST_TIMING
+						] as InvocationTiming | undefined
+						const elapsed = performance.now() - request.started
+						headers['server-timing'] = isStreamedBatch(interceptor, response)
+							? // Its calls are still running: only what is already final.
+								formatFirstResult(elapsed, request.timing.queue_ms)
+							: invocation === undefined
+								? formatServerTiming(elapsed, request.timing)
+								: `${formatServerTiming(elapsed, request.timing)}, handler;dur=${invocation.procedureMs.toFixed(2)}`
+						headers['access-control-expose-headers'] = exposeHeader(
+							headers['access-control-expose-headers'],
+							'Server-Timing'
 						)
-					} else {
-						const baseTiming = formatServerTiming(elapsed, request.timing)
-						headers['server-timing'] =
-							invocation !== undefined
-								? `${baseTiming}, handler;dur=${invocation.procedureMs.toFixed(2)}`
-								: baseTiming
 					}
-					headers['access-control-expose-headers'] = exposeHeader(
-						headers['access-control-expose-headers'],
-						'Server-Timing'
-					)
-				}
-				if (isSse) {
-					headers['cache-control'] = 'no-cache'
-					headers['x-accel-buffering'] = 'no'
+					if (isSse) {
+						headers['cache-control'] = 'no-cache'
+						headers['x-accel-buffering'] = 'no'
+					}
+					response = { ...response, headers }
 				}
 
-				return { matched: true, response: { ...response, headers } }
+				const encoding =
+					compress && !isSse && interceptor.request.method !== 'HEAD'
+						? negotiateEncoding(
+								flattenHeader(interceptor.request.headers['accept-encoding'])
+							)
+						: undefined
+				if (encoding)
+					response = await compressResponse(response, encoding, request?.node)
+				return response === result.response
+					? result
+					: { matched: true, response }
 			}
 			return {
 				...options,
@@ -760,6 +751,7 @@ export function createMounts<R extends AnyRouter, H>(
 		batch = true,
 		maxBodySize,
 		serverTiming = true,
+		compress = true,
 		sseKeepAlive = true
 	} = options
 	type T = InferRouterInitialContext<R>
@@ -825,7 +817,7 @@ export function createMounts<R extends AnyRouter, H>(
 	): HandlerOptions<T> => {
 		const plugins: Plugin<T>[] = [
 			...extra,
-			mountPlugin<T>(serverTiming, statusMap)
+			mountPlugin<T>(serverTiming, compress, statusMap)
 		]
 		if (!extra.some((plugin) => plugin.name === '~response-headers'))
 			plugins.push(new ResponseHeadersHandlerPlugin<T>())
