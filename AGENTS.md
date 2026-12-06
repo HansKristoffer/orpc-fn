@@ -18,6 +18,8 @@ Keep the model minimal; wait until a consumer needs an addition. If a rule here 
 - **Procedure state:** Stored under the single `'orpc-fn'` key in oRPC procedure meta so it survives `os.router()` rebuilding.
 - **Execution pipeline:** Middleware runs guards, injects extras and bound `call`, opens spans, and logs one `fn.completed` line after oRPC validation settles. Operational logging and completion hooks must never change a call's outcome (opt-in audit logging with `onFailure: 'closed'` or `audit.flush(txSink)` is the deliberate exception; see [docs/decisions.md](docs/decisions.md)). Route `name` is both span name and OpenAPI `operationId`.
 - **Live queries:** `fnLive` subscribes before loading its first snapshot, then reruns or reduces on events.
+- **Hot paths:** The sync guard/extras/handler path, untraced fast path, codec fast serializer, ring buffers, backlog parse cache, sync zlib, `pathnameOf` and the encoding cache were each measured (PR #49). Benchmark before and after changing one; don't remove one to shorten code.
+- **Adapter internals:** HTTP adapters share `src/http/` (`mount.ts` for options, context, plugins and compression; `exports.ts` for the names every adapter subpath re-exports). MCP SDK subpaths share `src/mcp/core.ts`; tool and CLI adapters call procedures through `callProcedure` and walk routers with `walkResolvedProcedures`.
 - **Releases:** Release Please owns `version` and `CHANGELOG.md` from PR titles; never edit them by hand. Keep `NPM_TOKEN`, `NODE_AUTH_TOKEN`, and `registry-url` out of `release.yml` (they break OIDC trusted publishing). Read [docs/releasing.md](docs/releasing.md) before changing release config or publishing.
 
 ## Hit every surface
@@ -34,7 +36,7 @@ Before finishing, walk every surface below and state which applied:
 
 ## Verification
 
-- Run `bun run check` (`build` + `typecheck` + `biome check`; also wired to `.husky/pre-commit`) and focused `bun test <file>`. Format with `bun run lint:write`. Note `typecheck` reads `dist/` via `examples/adoption`, so run `bun run check` (or `build` first) on a fresh checkout.
+- Run `bun run check` (`build` + `typecheck` + `biome check`; also wired to `.husky/pre-commit`) and focused `bun test <file>`. Format with `bun run lint:write`. Inside the repo, `orpc-fn` imports resolve to `src/` (tsconfig `paths`); `test:consumers` checks the packed package.
 - Redis tests skip unless `REDIS_URL` is set (`redis://localhost:6379` in CI).
 - Run packaging checks (`test:consumers`, `test:client-bundle`, `verify:package`, `attw`, `publint`) only when exports, peers, or packaging change, and `test:types-performance` only when public types change. Leave the full Node/peer matrix to CI.
 - Test observable behaviour and public contracts (use `tests/fixture.ts` for app-shaped routes and `tests/consumers/types.ts` for compile-pass/compile-fail type contracts). Ship every behaviour change or bug fix with a focused regression test.
@@ -44,7 +46,7 @@ Before finishing, walk every surface below and state which applied:
 
 - Open a PR only when asked.
 - Use a conventional PR title (enforced by CI and read by Release Please: `fix:`/`perf:` patch, `feat:`/`feat!:` minor while `0.x`; `docs:`/`chore:`/`test:`/`refactor:`/`ci:` no release). For breaking changes (`feat!:`), include consumer migration steps in the PR body.
-- Body: problem in 1–2 sentences, change (including surfaces touched), verification, and the model and harness used.
+- Body: follow `.github/pull_request_template.md`.
 
 ## Documentation
 
