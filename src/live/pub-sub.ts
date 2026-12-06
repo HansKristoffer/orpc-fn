@@ -1324,7 +1324,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 								error instanceof InitializationTimeoutError
 							)
 								throw error
-							// Malformed backlog entries are skipped.
 							report.parseError('replay', error)
 							continue
 						}
