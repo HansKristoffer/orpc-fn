@@ -203,11 +203,15 @@ export function compressResponse<T extends StandardResponse>(
 		body: node
 			? node.endWith(bytes)
 			: new Blob([bytes as Uint8Array<ArrayBuffer>]),
-		// Bytes, not a file: no disposition, no body hint.
+		// Bytes, not a file: no disposition. A sized body reads as a file unless
+		// its type is exactly JSON, so another JSON type keeps the `json` hint.
 		headers: encoded({
 			'content-type': contentType,
 			'content-disposition': headers['content-disposition'] ?? [],
-			'standard-server': []
+			'standard-server':
+				contentType.split(';')[0]!.trim().toLowerCase() === 'application/json'
+					? []
+					: 'json'
 		})
 	})
 	const compressed = compressBytes(encoding, raw)

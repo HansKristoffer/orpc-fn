@@ -111,6 +111,13 @@ const router = createRouter({
 			return { rows }
 		}
 	}),
+	patchJson: fn({
+		name: 'patchJson',
+		handler: ({ context }) => {
+			context.resHeaders?.set('content-type', 'application/json-patch+json')
+			return { rows }
+		}
+	}),
 	partial: fn({
 		name: 'partial',
 		handler: ({ context }) => {
@@ -1096,6 +1103,23 @@ for (const adapter of adapters) {
 			})
 			expect(partial.headers['content-encoding']).toBeUndefined()
 			expect(partial.headers['content-range']).toBe('bytes 0-99/200')
+		})
+
+		test('compressed JSON of another JSON type keeps its body hint', async () => {
+			const url = await serve()
+			const plain = await raw(`${url}/rpc/patchJson`, { body: rpcBody() })
+			const compressed = await raw(`${url}/rpc/patchJson`, {
+				headers: { 'accept-encoding': 'gzip' },
+				body: rpcBody()
+			})
+			expect(compressed.headers['content-encoding']).toBe('gzip')
+			expect(compressed.headers['content-type']).toBe(
+				plain.headers['content-type']
+			)
+			expect(compressed.headers['standard-server']).toBe(
+				plain.headers['standard-server']
+			)
+			expect(decode(compressed)).toEqual(decode(plain))
 		})
 
 		test('requests outside the prefixes or matching no procedure get a 404', async () => {
