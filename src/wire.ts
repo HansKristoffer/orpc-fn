@@ -55,8 +55,14 @@ function parse(body: unknown, what: string): unknown {
 	}
 }
 
-const stringify = (envelope: Envelope | undefined): string =>
-	envelope === undefined ? '' : JSON.stringify(envelope)
+/** A request or response body: empty for `undefined`. */
+function encodeBody(value: unknown, what: string): string {
+	const envelope = toEnvelope(value, what)
+	return envelope === undefined ? '' : JSON.stringify(envelope)
+}
+
+const decodeBody = (body: unknown, what: string) =>
+	fromEnvelope(parse(body, what), what)
 
 /**
  * The body of a `POST` to a procedure, sent as `application/json`. An
@@ -70,12 +76,12 @@ const stringify = (envelope: Envelope | undefined): string =>
  * ```
  */
 export function encodeRpcRequest(input: unknown): string {
-	return stringify(toEnvelope(input, 'the input'))
+	return encodeBody(input, 'the input')
 }
 
 /** The input a request body carries; the body as text or parsed JSON. */
 export function decodeRpcRequest(body: unknown): unknown {
-	return fromEnvelope(parse(body, 'the request body'), 'the request body')
+	return decodeBody(body, 'the request body')
 }
 
 /**
@@ -89,7 +95,7 @@ export function decodeRpcRequest(body: unknown): unknown {
  * ```
  */
 export function encodeRpcResponse(output: unknown): string {
-	return stringify(toEnvelope(output, 'the output'))
+	return encodeBody(output, 'the output')
 }
 
 /**
@@ -98,7 +104,7 @@ export function encodeRpcResponse(output: unknown): string {
  * `{ defined, code, message, data }`.
  */
 export function decodeRpcResponse(body: unknown): unknown {
-	return fromEnvelope(parse(body, 'the response body'), 'the response body')
+	return decodeBody(body, 'the response body')
 }
 
 /**

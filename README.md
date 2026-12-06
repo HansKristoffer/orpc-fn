@@ -169,7 +169,7 @@ The `subscribe` route runs builder middleware and the same fn guards/extras/meta
 - `coalesceMs` performs one rerun for an invalidation batch. Reducers process every event but emit their final full state; ordered patch payloads remain ordered. Batches are bounded (1000 events by default in `streamLiveSnapshots`).
 - `authFn` and `useBacklog`/`backlogSize`/`backlogTtl` work as on `createPubSub`.
 - Live queries reload a full snapshot after overflow or reconnect. Raw pub/sub streams fail with `SERVICE_UNAVAILABLE` after detected loss, or emit an application-provided `overflowMarker` that must trigger recovery.
-- The route's guards (static values and `guardResolvers`) run again before each live update, rerun or folded, so a permission or feature flag removed mid-stream ends the stream with the guard's error instead of sending the next snapshot. orpc-fn 0.9.1 did this by rerunning the whole procedure; 0.9.2 to 0.11.0 ran guards only when the stream opened. `rerunGuards: false` keeps the opening authorization for a route whose guards are costly. Middleware, input parsing and extras still run once per stream.
+- The route's guards (static values and `guardResolvers`) run again before each live update, rerun or folded, so a permission or feature flag removed mid-stream ends the stream with the guard's error instead of sending the next snapshot. `rerunGuards: false` keeps the opening authorization for a route whose guards are costly. Middleware, input parsing and extras still run once per stream.
 - `reauthorize` adds an access check of its own before each live update, after the guards. Initial authorization covers idle streams; `pubsub.maxStreamAgeMs` ends every route stream after that age (plus up to 10% jitter), and the client helpers reconnect with a freshly built context.
 - `safePublish` logs publish errors at `warn` instead of throwing them; it does not retry or guarantee delivery. `pubsub.safePublish` sets the default for every definition.
 - A route that only publishes needs no `createPublisher` beside it: `fnLive` returns `publish`.
@@ -353,13 +353,11 @@ An app that builds a server per request lists and converts its tools once with `
 
 The adapter installs the SDK list/call handlers on a low-level `Server` (also accessible as `McpServer.server`). Use one registration per server; these handlers own its tool list. It forwards cancellation, validates/coerces arguments, applies procedure authorization, and formats results as JSON/text MCP content. Override `formatResult` for images, structured content or other presentation. A failed call answers as on `orpc-fn/mastra`: expected errors as `CODE: message` with the paths of rejected arguments, anything else as a fixed sentence reported to `onError`. Tool selection is required. Object unions are supported. A stream cannot be a tool, so a streaming procedure the filter accepts is left out, and one filter such as `hasTag('external')` can describe a REST surface that has streams too; pass `streams: 'throw'` (also to `listTools` and `prepareMcpTools`) to fail on one instead. Resolve lazy routers first with oRPC's `unlazyRouter`.
 
-Sanitized tool-name collisions between distinct procedures throw; identical aliases are deduplicated. Override `name` to resolve deliberate collisions. Tool names are the sanitized `fn` names (`user.me` becomes `user-me`). Input schemas carry the same JSON Schema as your OpenAPI docs (dates become `string`/`date-time`), minus a `pattern` that repeats a standard `format` (see [`orpc-fn/mastra`](#orpc-fnmastra); `keepFormatPatterns: true` keeps it), and validation turns dates back into `Date`s. Validation returns the raw arguments, and `call(procedure, args, { context })` parses those: transforms/refinements must be pure: SDK validation and procedure execution may run them more than once, always on raw input. `readOnlyHint` defaults to GET routes; pass `readOnly` to change it. `hasTag(tag)` also works as an oRPC `OpenAPIHandler` filter.
+Sanitized tool-name collisions between distinct procedures throw; identical aliases are deduplicated. Override `name` to resolve deliberate collisions. Tool names are the sanitized `fn` names (`user.me` becomes `user-me`). Input schemas carry the same JSON Schema as your OpenAPI docs (dates become `string`/`date-time`), minus a `pattern` that repeats a standard `format` (see [`orpc-fn/mastra`](#orpc-fnmastra); `keepFormatPatterns: true` keeps it), and validation turns dates back into `Date`s. Validation returns the raw arguments, and `call(procedure, args, { context })` parses those: transforms/refinements must be pure: SDK validation and procedure execution may run them more than once, always on raw input. Tool descriptions are the route's `description`, else its `summary`, as on `orpc-fn/mastra` and in `readFnMeta(...).description`. `readOnlyHint` defaults to GET routes; pass `readOnly` to change it. `hasTag(tag)` also works as an oRPC `OpenAPIHandler` filter.
 
 Filters combine without spelling out `(procedure, path)`: `hasTags('external', 'mcp-support')` needs every tag, and `allOf(...filters)`, `anyOf(...filters)` and `not(filter)` compose any filters, e.g. `allOf(hasTag('external'), not(hasTag('beta')))`. They are exported wherever `hasTag` is (`orpc-fn/mcp`, `orpc-fn/openapi` and the HTTP adapters).
 
 ## `orpc-fn/cli`
-
-Tool descriptions are the route's `description`, else its `summary`, for MCP, Mastra and `readFnMeta(...).description` alike.
 
 Built on `hanzio/cli`, which orpc-fn depends on (`hanzio` ^3.4.0). Your `defineCli` must come from the same `hanzio` copy, so keep your own `hanzio` on a matching major.
 
@@ -739,7 +737,6 @@ const persister = createAsyncStoragePersister({ storage: AsyncStorage, ...queryC
 - [Decisions: what oRPC already ships and why this exists](docs/decisions.md)
 - [Releasing](docs/releasing.md)
 - [Independent core, tenant, revision, MCP and Expo examples](examples/adoption/README.md)
-- [Example: Hono, in-memory pub/sub, two routes and a live query](examples/basic/server.ts)
 
 ## License
 

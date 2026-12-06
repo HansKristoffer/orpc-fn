@@ -10,13 +10,16 @@ export type CapturedBatch = {
 }
 
 /**
- * The request oRPC's client sends for a streaming batch of no-input calls
- * to `paths`, captured instead of sent, so a test can replay it with its own
- * headers. The batch format is oRPC's to define.
+ * The request oRPC's client sends for a batch of calls (a path, or a path
+ * and its input), captured instead of sent, so a test can replay it with
+ * its own headers. The batch format is oRPC's to define.
  */
-export async function captureStreamingBatch(
-	paths: readonly string[],
-	prefix: `/${string}` = '/rpc'
+export async function captureBatch(
+	calls: readonly (string | readonly [path: string, input: unknown])[],
+	{
+		prefix = '/rpc',
+		mode = 'streaming'
+	}: { prefix?: `/${string}`; mode?: 'streaming' | 'buffered' } = {}
 ): Promise<CapturedBatch> {
 	let captured: CapturedBatch | undefined
 	const link = new RPCLink({
@@ -33,13 +36,20 @@ export async function captureStreamingBatch(
 		},
 		plugins: [
 			new BatchLinkPlugin({
-				mode: 'streaming',
+				mode,
 				groups: [{ condition: () => true, context: {} }]
 			})
 		]
 	})
-	const client = createORPCClient<Record<string, () => Promise<unknown>>>(link)
-	await Promise.allSettled(paths.map((path) => client[path]?.()))
+	const client =
+		createORPCClient<Record<string, (input?: unknown) => Promise<unknown>>>(
+			link
+		)
+	await Promise.allSettled(
+		calls.map((call) =>
+			typeof call === 'string' ? client[call]?.() : client[call[0]]?.(call[1])
+		)
+	)
 	if (!captured) throw new Error('no batch request was sent')
 	return captured
 }

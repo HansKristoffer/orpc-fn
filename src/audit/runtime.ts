@@ -1,8 +1,7 @@
 import { ORPCError } from '@orpc/server'
 import type { FnLogger } from '../logger.js'
 import { errorCodeOf, errorMessageOf, type SpanLike } from '../otel.js'
-import { isPromiseLike } from '../stream.js'
-import type { MaybePromise } from '../types.js'
+import type { BuilderLike, MaybePromise } from '../types.js'
 import type { AuditCallMeta } from './bridge.js'
 import {
 	defaultFieldRedactor,
@@ -15,14 +14,13 @@ import type {
 	AuditAdHocEvent,
 	AuditChanges,
 	AuditChannel,
-	AuditDenialPredicate,
+	AuditConfig,
 	AuditErrorPhase,
 	AuditEvent,
 	AuditFailureMode,
 	AuditOutcome,
 	AuditRecorder,
 	AuditRequestInfo,
-	AuditSink,
 	AuditSinkFn,
 	AuditStreamPhase,
 	AuditTarget,
@@ -30,10 +28,17 @@ import type {
 	StoredAuditMeta
 } from './types.js'
 
+type Event = AuditEvent<Record<string, unknown>>
+type Sink = AuditSinkFn<Record<string, unknown>>
+
+/** @internal `AuditConfig` as the runtime sees it, after `createFn` erases its generics. */
+export type RuntimeAuditConfig = AuditConfig<
+	Record<string, BuilderLike>,
+	Record<string, unknown>
+>
+
 const INVALID_TRACE_ID = '00000000000000000000000000000000'
 const INVALID_SPAN_ID = '0000000000000000'
-
-const ANONYMOUS_ACTOR: AuditActor = { id: 'anonymous', type: 'anonymous' }
 
 /** Default denial classifier: true when `errorCodeOf(error)` is `'UNAUTHORIZED'` or `'FORBIDDEN'`. */
 export function isDeniedAuditError(error: unknown): boolean {
@@ -41,8 +46,8 @@ export function isDeniedAuditError(error: unknown): boolean {
 	return code === 'UNAUTHORIZED' || code === 'FORBIDDEN'
 }
 
-/** @internal Read valid non-zero traceId/spanId from an optional `SpanLike.spanContext`. */
-export function spanIdsOf(
+/** Valid non-zero traceId/spanId from an optional `SpanLike.spanContext`. */
+function spanIdsOf(
 	span: SpanLike | undefined
 ): { traceId: string; spanId: string } | undefined {
 	if (!span || typeof span.spanContext !== 'function') return undefined
@@ -71,38 +76,38 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-type RouteTargetResolver = (params: {
-	input: unknown
-	context: unknown
-}) => MaybePromise<AuditTargetInput | undefined>
+function check(ok: boolean, label: string, expected: string): asserts ok {
+	if (!ok) throw new TypeError(`orpc-fn: ${label} must be ${expected}`)
+}
 
-type RouteMetadataResolver = (params: {
-	input: unknown
-	context: unknown
-}) => MaybePromise<Record<string, unknown> | undefined>
+function checkOneOf<T extends string>(
+	value: unknown,
+	allowed: readonly [T, T],
+	label: string
+): asserts value is T | undefined {
+	check(
+		value === undefined || allowed.includes(value as T),
+		label,
+		`'${allowed[0]}' or '${allowed[1]}'`
+	)
+}
 
-/** @internal Parsed route-level audit configuration. */
-export type NormalizedRouteAudit =
-	| {
-			mode: 'unset'
-			stored: undefined
-	  }
-	| {
-			mode: 'disabled'
-			reason?: string
-			auditDenials?: boolean
-			stored: Extract<StoredAuditMeta, { enabled: false }>
-	  }
-	| {
-			mode: 'enabled'
-			action: string
-			onFailure?: AuditFailureMode
-			nested?: 'emit' | 'skip'
-			captureInput: boolean
-			target?: AuditTargetInput | RouteTargetResolver
-			metadata?: Record<string, unknown> | RouteMetadataResolver
-			stored: Extract<StoredAuditMeta, { enabled: true }>
-	  }
+type RouteResolverParams = { input: unknown; context: unknown }
+
+/** @internal Parsed route-level audit configuration; everything else is read from `stored`. */
+export type NormalizedRouteAudit = {
+	stored: StoredAuditMeta | undefined
+	target?:
+		| AuditTargetInput
+		| ((
+				params: RouteResolverParams
+		  ) => MaybePromise<AuditTargetInput | undefined>)
+	metadata?:
+		| Record<string, unknown>
+		| ((
+				params: RouteResolverParams
+		  ) => MaybePromise<Record<string, unknown> | undefined>)
+}
 
 const DISABLED_AUDIT_KEYS = new Set(['enabled', 'reason', 'auditDenials'])
 const ENABLED_AUDIT_KEYS = new Set([
@@ -121,152 +126,93 @@ export function normalizeRouteAudit(
 	routeName: string,
 	factoryAuditConfigured: boolean
 ): NormalizedRouteAudit {
-	if (raw === undefined) return { mode: 'unset', stored: undefined }
+	if (raw === undefined) return { stored: undefined }
 	if (!factoryAuditConfigured) {
 		throw new TypeError(
 			`orpc-fn: route "${routeName}" declares audit, but createFn({ audit }) is not configured`
 		)
 	}
-	if (raw === false) {
-		const stored: Extract<StoredAuditMeta, { enabled: false }> = {
-			enabled: false
-		}
-		return { mode: 'disabled', stored }
-	}
-	if (raw === true) {
-		const stored: Extract<StoredAuditMeta, { enabled: true }> = {
-			enabled: true,
-			action: routeName
-		}
-		return {
-			mode: 'enabled',
-			action: routeName,
-			captureInput: false,
-			stored
-		}
-	}
-	if (!isRecord(raw)) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit option must be a boolean or object`
-		)
-	}
+	if (raw === false) return { stored: { enabled: false } }
+	if (raw === true) return { stored: { enabled: true, action: routeName } }
+	const label = `route "${routeName}" audit`
+	check(isRecord(raw), `${label} option`, 'a boolean or object')
+	const options = raw as Record<string, unknown>
 	const allowedKeys =
-		raw.enabled === false ? DISABLED_AUDIT_KEYS : ENABLED_AUDIT_KEYS
-	for (const key of Object.keys(raw)) {
+		options.enabled === false ? DISABLED_AUDIT_KEYS : ENABLED_AUDIT_KEYS
+	for (const key of Object.keys(options)) {
 		if (!allowedKeys.has(key)) {
 			throw new TypeError(
 				`orpc-fn: unknown audit option "${key}" on route "${routeName}"`
 			)
 		}
 	}
-	if (raw.enabled === false) {
-		if (raw.reason !== undefined && typeof raw.reason !== 'string') {
-			throw new TypeError(
-				`orpc-fn: route "${routeName}" audit.reason must be a string`
-			)
-		}
-		if (
-			raw.auditDenials !== undefined &&
-			typeof raw.auditDenials !== 'boolean'
-		) {
-			throw new TypeError(
-				`orpc-fn: route "${routeName}" audit.auditDenials must be a boolean`
-			)
-		}
-		const stored: Extract<StoredAuditMeta, { enabled: false }> = {
-			enabled: false,
-			...(raw.reason !== undefined ? { reason: raw.reason } : {}),
-			...(raw.auditDenials !== undefined
-				? { auditDenials: raw.auditDenials }
-				: {})
-		}
+	const { enabled, reason, auditDenials, onFailure, nested } = options
+	const { captureInput, target, metadata } = options
+	const action = options.action ?? routeName
+	if (enabled === false) {
+		check(
+			reason === undefined || typeof reason === 'string',
+			`${label}.reason`,
+			'a string'
+		)
+		check(
+			auditDenials === undefined || typeof auditDenials === 'boolean',
+			`${label}.auditDenials`,
+			'a boolean'
+		)
 		return {
-			mode: 'disabled',
-			...(raw.reason !== undefined ? { reason: raw.reason } : {}),
-			...(raw.auditDenials !== undefined
-				? { auditDenials: raw.auditDenials }
-				: {}),
-			stored
+			stored: {
+				enabled: false,
+				...(reason !== undefined ? { reason } : {}),
+				...(auditDenials !== undefined ? { auditDenials } : {})
+			}
 		}
 	}
-	if (raw.enabled !== undefined && raw.enabled !== true) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.enabled must be a boolean`
-		)
-	}
-	const action = raw.action ?? routeName
-	if (typeof action !== 'string' || !action) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.action must be a non-empty string`
-		)
-	}
-	if (
-		raw.onFailure !== undefined &&
-		raw.onFailure !== 'open' &&
-		raw.onFailure !== 'closed'
-	) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.onFailure must be 'open' or 'closed'`
-		)
-	}
-	if (
-		raw.nested !== undefined &&
-		raw.nested !== 'emit' &&
-		raw.nested !== 'skip'
-	) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.nested must be 'emit' or 'skip'`
-		)
-	}
-	if (raw.captureInput !== undefined && typeof raw.captureInput !== 'boolean') {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.captureInput must be a boolean`
-		)
-	}
-	if (
-		raw.target !== undefined &&
-		typeof raw.target !== 'function' &&
-		!isValidTargetInput(raw.target)
-	) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.target must be a target, array of targets, or function`
-		)
-	}
-	if (
-		raw.metadata !== undefined &&
-		typeof raw.metadata !== 'function' &&
-		!isPlainObject(raw.metadata)
-	) {
-		throw new TypeError(
-			`orpc-fn: route "${routeName}" audit.metadata must be an object or function`
-		)
-	}
-
-	const captureInput = raw.captureInput === true
-	const stored: Extract<StoredAuditMeta, { enabled: true }> = {
-		enabled: true,
-		action,
-		...(raw.onFailure !== undefined ? { onFailure: raw.onFailure } : {}),
-		...(raw.nested !== undefined ? { nested: raw.nested } : {}),
-		...(captureInput ? { captureInput: true } : {})
-	}
+	check(
+		enabled === undefined || enabled === true,
+		`${label}.enabled`,
+		'a boolean'
+	)
+	check(
+		typeof action === 'string' && action !== '',
+		`${label}.action`,
+		'a non-empty string'
+	)
+	checkOneOf(onFailure, ['open', 'closed'], `${label}.onFailure`)
+	checkOneOf(nested, ['emit', 'skip'], `${label}.nested`)
+	check(
+		captureInput === undefined || typeof captureInput === 'boolean',
+		`${label}.captureInput`,
+		'a boolean'
+	)
+	check(
+		target === undefined ||
+			typeof target === 'function' ||
+			isValidTargetInput(target),
+		`${label}.target`,
+		'a target, array of targets, or function'
+	)
+	check(
+		metadata === undefined ||
+			typeof metadata === 'function' ||
+			isPlainObject(metadata),
+		`${label}.metadata`,
+		'an object or function'
+	)
 	return {
-		mode: 'enabled',
-		action,
-		...(raw.onFailure !== undefined ? { onFailure: raw.onFailure } : {}),
-		...(raw.nested !== undefined ? { nested: raw.nested } : {}),
-		captureInput,
-		...(raw.target !== undefined
-			? { target: raw.target as AuditTargetInput | RouteTargetResolver }
+		stored: {
+			enabled: true,
+			action,
+			...(onFailure !== undefined ? { onFailure } : {}),
+			...(nested !== undefined ? { nested } : {}),
+			...(captureInput === true ? { captureInput } : {})
+		},
+		...(target !== undefined
+			? { target: target as NonNullable<NormalizedRouteAudit['target']> }
 			: {}),
-		...(raw.metadata !== undefined
-			? {
-					metadata: raw.metadata as
-						| Record<string, unknown>
-						| RouteMetadataResolver
-				}
-			: {}),
-		stored
+		...(metadata !== undefined
+			? { metadata: metadata as NonNullable<NormalizedRouteAudit['metadata']> }
+			: {})
 	}
 }
 
@@ -279,114 +225,82 @@ function isTarget(value: unknown): value is AuditTarget {
 }
 
 function isValidTargetInput(value: unknown): value is AuditTargetInput {
-	if (isTarget(value)) return true
-	return Array.isArray(value) && value.every(isTarget)
-}
-
-function isTargetArray(
-	value: AuditTargetInput
-): value is readonly AuditTarget[] {
-	return Array.isArray(value)
+	return isTarget(value) || (Array.isArray(value) && value.every(isTarget))
 }
 
 function normalizeTargets(value: AuditTargetInput | undefined): AuditTarget[] {
 	if (value === undefined) return []
-	return isTargetArray(value) ? [...value] : [value]
+	return Array.isArray(value) ? [...value] : [value as AuditTarget]
 }
 
-type ResolvedActorOutput =
-	| { actor: AuditActor; tenantId?: string }
-	| AuditActor
-	| undefined
-
-type ResolvedRequestOutput =
-	| (AuditRequestInfo & { correlationId?: string; requestId?: string })
-	| undefined
-
-/** @internal Untyped runtime representation of `AuditConfig`. */
-export type RuntimeAuditConfig = {
-	sink: AuditSink<Record<string, unknown>>
-	onError: (
-		error: unknown,
-		context: {
-			events: readonly AuditEvent<Record<string, unknown>>[]
-			route: { name: string; procedure: string }
-			phase: AuditErrorPhase
-		}
-	) => void
-	resolveActor: (params: {
-		procedure: string
-		name: string
-		meta: Record<string, unknown>
-		handlerStarted: boolean
-		contextReady: boolean
-		context: unknown
-	}) => MaybePromise<ResolvedActorOutput>
-	resolveRequest?: (params: {
-		context: unknown
-		request: AuditCallMeta['request']
-		channel: AuditChannel
-	}) => MaybePromise<ResolvedRequestOutput>
-	onFailure?: AuditFailureMode
-	auditDenials?: boolean | AuditDenialPredicate
-	isDeniedError?: (error: unknown) => boolean
-	redact?: ((value: unknown) => unknown) | false
-	beforeEmit?: (
-		event: AuditEvent<Record<string, unknown>>
-	) => MaybePromise<AuditEvent<Record<string, unknown>> | null>
-	nested?: 'emit' | 'skip'
+function validateAuditConfig(config: RuntimeAuditConfig): void {
+	check(isRecord(config), 'audit', 'an object')
+	const { sink } = config
+	check(
+		typeof sink === 'function' ||
+			(typeof sink === 'object' &&
+				sink !== null &&
+				typeof sink.write === 'function'),
+		'audit.sink',
+		'a function or an object with a write() method'
+	)
+	check(typeof config.onError === 'function', 'audit.onError', 'a function')
+	check(
+		typeof config.resolveActor === 'function',
+		'audit.resolveActor',
+		'a function'
+	)
+	checkOneOf(config.onFailure, ['open', 'closed'], 'audit.onFailure')
+	checkOneOf(config.nested, ['emit', 'skip'], 'audit.nested')
+	check(
+		config.auditDenials === undefined ||
+			typeof config.auditDenials === 'boolean' ||
+			typeof config.auditDenials === 'function',
+		'audit.auditDenials',
+		'a boolean or function'
+	)
+	check(
+		config.redact === undefined ||
+			config.redact === false ||
+			typeof config.redact === 'function',
+		'audit.redact',
+		'a function or false'
+	)
 }
 
-export function validateAuditConfig(config: RuntimeAuditConfig): void {
-	if (typeof config !== 'object' || config === null || Array.isArray(config)) {
-		throw new TypeError('orpc-fn: audit must be an object')
+/** Redacts `changes` snapshots as plain records and each diff value with its field path. */
+function redactChanges(
+	changes: AuditChanges,
+	redactor: (value: unknown) => unknown
+): AuditChanges {
+	const out: AuditChanges = {}
+	if (changes.before !== undefined) {
+		out.before = redactPlainRecord(changes.before, redactor)
 	}
-	const validSink =
-		typeof config.sink === 'function' ||
-		(typeof config.sink === 'object' &&
-			config.sink !== null &&
-			typeof config.sink.write === 'function')
-	if (!validSink) {
-		throw new TypeError(
-			'orpc-fn: audit.sink must be a function or an object with a write() method'
-		)
+	if (changes.after !== undefined) {
+		out.after = redactPlainRecord(changes.after, redactor)
 	}
-	if (typeof config.onError !== 'function') {
-		throw new TypeError('orpc-fn: audit.onError must be a function')
+	if (changes.diff !== undefined) {
+		out.diff = changes.diff.map((entry) => {
+			const segments = entry.path
+				.replace(/^\//, '')
+				.split('/')
+				.map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'))
+			const key = segments[segments.length - 1] ?? ''
+			const dotted = segments.join('.')
+			const mask = (value: unknown) =>
+				redactor === defaultRedactor
+					? defaultFieldRedactor(value, key, dotted)
+					: redactor(value)
+			return {
+				path: entry.path,
+				op: entry.op,
+				...(entry.before !== undefined ? { before: mask(entry.before) } : {}),
+				...(entry.after !== undefined ? { after: mask(entry.after) } : {})
+			}
+		})
 	}
-	if (typeof config.resolveActor !== 'function') {
-		throw new TypeError('orpc-fn: audit.resolveActor must be a function')
-	}
-	if (
-		config.onFailure !== undefined &&
-		config.onFailure !== 'open' &&
-		config.onFailure !== 'closed'
-	) {
-		throw new TypeError("orpc-fn: audit.onFailure must be 'open' or 'closed'")
-	}
-	if (
-		config.nested !== undefined &&
-		config.nested !== 'emit' &&
-		config.nested !== 'skip'
-	) {
-		throw new TypeError("orpc-fn: audit.nested must be 'emit' or 'skip'")
-	}
-	if (
-		config.auditDenials !== undefined &&
-		typeof config.auditDenials !== 'boolean' &&
-		typeof config.auditDenials !== 'function'
-	) {
-		throw new TypeError(
-			'orpc-fn: audit.auditDenials must be a boolean or function'
-		)
-	}
-	if (
-		config.redact !== undefined &&
-		config.redact !== false &&
-		typeof config.redact !== 'function'
-	) {
-		throw new TypeError('orpc-fn: audit.redact must be a function or false')
-	}
+	return out
 }
 
 type ResolvedRequestResult = {
@@ -396,7 +310,7 @@ type ResolvedRequestResult = {
 	error?: unknown
 }
 
-export type ParentAuditChain = {
+type ParentAuditChain = {
 	correlationId: string
 	channel: AuditChannel
 	depth: number
@@ -408,7 +322,7 @@ export type ParentAuditChain = {
 	resolveTreeRequest: () => Promise<ResolvedRequestResult>
 }
 
-export type AuditInvocationParams = {
+type AuditInvocationParams = {
 	routeAudit: NormalizedRouteAudit
 	routeName: string
 	procedureKey: string
@@ -428,49 +342,40 @@ export type AuditInvocationParams = {
 	}
 }
 
+/** @internal Per-call audit state used by `createFn` middleware and live streams. */
 export type AuditInvocationHandle = {
-	readonly eventId: string
-	readonly correlationId: string
-	readonly channel: AuditChannel
-	readonly depth: number
 	/** Chain metadata passed to nested `call()` invocations. */
 	readonly childChain: ParentAuditChain
-	/** Whether this invocation is actively auditing normal completion. */
-	readonly enabled: boolean
-	/** Handler-facing recorder (used when `createFn({ audit })` is configured). */
+	/** Handler-facing recorder. */
 	readonly recorder: AuditRecorder<Record<string, unknown>>
-	/** Detached no-op recorder for `fnLive` snapshot reruns. */
+	/** No-op recorder for `fnLive` snapshot reruns. */
 	readonly detachedRecorder: AuditRecorder<Record<string, unknown>>
 	/** Release admission tracking when the invocation finishes. */
 	finish: () => void
 	/** Check shutdown admission before executing an audited route. */
 	checkAdmission: () => void
-	/** Called when a non-streaming route settles (success or error). */
+	/** Called when a non-streaming route settles. */
 	settle: (outcome: { success: boolean; error?: unknown }) => Promise<void>
-	/** Called by streaming routes once opened & authorized (before yielding items). */
+	/** Called by streaming routes once opened and authorized, before yielding items. */
 	markStreamOpened: () => Promise<void>
-	/** Suppress automatic stream-open emission (e.g. subscription closed before open). */
+	/** Skip the open event (e.g. the subscription closed before opening). */
 	suppressStreamOpen: () => void
-	/** Called when a stream ends (with optional error or mid-stream revocation). */
-	settleStream: (error?: unknown, revoked?: boolean) => Promise<void>
+	/** Called when a stream ends, with its error if it failed. */
+	settleStream: (error?: unknown) => Promise<void>
 }
 
-export type AuditRuntime = {
-	beginInvocation: (params: AuditInvocationParams) => AuditInvocationHandle
-	shutdown: (beforeDrain: () => Promise<void>) => Promise<void>
-}
-
-export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
+/** @internal */
+export function createAuditRuntime(config: RuntimeAuditConfig) {
 	validateAuditConfig(config)
 
-	const defaultFailureMode: AuditFailureMode = config.onFailure ?? 'open'
+	const defaultFailureMode = config.onFailure ?? 'open'
 	const defaultNested = config.nested ?? 'emit'
 	const denialClassifier = config.isDeniedError ?? isDeniedAuditError
-	const redactor: ((value: unknown) => unknown) | undefined =
+	const redactor =
 		config.redact === false ? undefined : (config.redact ?? defaultRedactor)
 
 	const sink = config.sink
-	const writeToSink: AuditSinkFn<Record<string, unknown>> =
+	const writeToSink: Sink =
 		typeof sink === 'function' ? sink : (events) => sink.write(events)
 	const flushSink = typeof sink === 'function' ? undefined : sink.flush
 	const closeSink = typeof sink === 'function' ? undefined : sink.close
@@ -478,22 +383,21 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 	let terminated = false
 	let shutdownPromise: Promise<void> | undefined
 
-	// Tracks every admitted in-flight invocation and every active audit write
-	// so `shutdown()` waits for them before calling `sink.flush()` / `sink.close()`.
+	// Every admitted in-flight invocation and active write, so `shutdown()`
+	// drains them before `sink.flush()` / `sink.close()`.
 	const activeOperations = new Set<Promise<void>>()
-	const trackPromise = <T>(promise: Promise<T>): Promise<T> => {
+	const track = (promise: Promise<unknown>): void => {
 		const settled = promise.then(
 			() => {},
 			() => {}
 		)
 		activeOperations.add(settled)
 		void settled.finally(() => activeOperations.delete(settled))
-		return promise
 	}
 
 	const reportError = (
 		error: unknown,
-		events: readonly AuditEvent<Record<string, unknown>>[],
+		events: readonly Event[],
 		route: { name: string; procedure: string },
 		phase: AuditErrorPhase,
 		logger: FnLogger
@@ -507,125 +411,88 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 		}
 	}
 
-	const shouldAuditDenial = (
-		routeAudit: NormalizedRouteAudit,
-		params: {
-			name: string
-			procedure: string
-			error: unknown
-			errorCode: string | undefined
-			handlerStarted: boolean
-		}
-	): boolean => {
-		if (routeAudit.mode === 'disabled' && routeAudit.auditDenials === false) {
-			return false
-		}
-		if (config.auditDenials === false) return false
-		if (typeof config.auditDenials === 'function') {
-			return config.auditDenials(params)
-		}
-		return true
-	}
-
-	const beginInvocation = (
-		params: AuditInvocationParams
-	): AuditInvocationHandle => {
-		const {
-			routeAudit,
-			routeName,
-			procedureKey,
-			stream,
-			tags,
-			meta,
-			callMeta,
-			parent,
-			startedAt,
-			getState
-		} = params
+	const beginInvocation = ({
+		routeAudit,
+		routeName,
+		procedureKey,
+		stream,
+		tags,
+		meta,
+		callMeta,
+		parent,
+		startedAt,
+		getState
+	}: AuditInvocationParams): AuditInvocationHandle => {
 		const routeInfo = { name: routeName, procedure: procedureKey }
+		const stored = routeAudit.stored
+		const route = stored?.enabled ? stored : undefined
 		const depth = parent ? parent.depth + 1 : 0
 		const channel: AuditChannel =
 			parent?.channel ?? callMeta?.channel ?? 'internal'
-		const nestedPolicy =
-			routeAudit.mode === 'enabled'
-				? (routeAudit.nested ?? defaultNested)
-				: defaultNested
 		const enabled =
-			routeAudit.mode === 'enabled' && !(depth > 0 && nestedPolicy === 'skip')
-		const failureMode: AuditFailureMode =
-			routeAudit.mode === 'enabled'
-				? (routeAudit.onFailure ?? defaultFailureMode)
-				: defaultFailureMode
+			route !== undefined &&
+			!(depth > 0 && (route.nested ?? defaultNested) === 'skip')
+		const failureMode = route?.onFailure ?? defaultFailureMode
+		const routeAction = route?.action ?? routeName
 
 		const eventId = globalThis.crypto.randomUUID()
 		let cachedCorrelationId: string | undefined
 		const resolveBaseCorrelationId = (): string => {
 			if (parent) return parent.correlationId
-			if (cachedCorrelationId !== undefined) return cachedCorrelationId
-			const fromCall = callMeta?.getCorrelationId?.()
-			cachedCorrelationId = fromCall ?? globalThis.crypto.randomUUID()
+			cachedCorrelationId ??=
+				callMeta?.getCorrelationId?.() ?? globalThis.crypto.randomUUID()
 			return cachedCorrelationId
 		}
 
 		let resolvedRequestPromise: Promise<ResolvedRequestResult> | undefined
-		const resolveTreeRequest = (): Promise<ResolvedRequestResult> => {
-			if (parent) return parent.resolveTreeRequest()
-			if (resolvedRequestPromise) return resolvedRequestPromise
-			resolvedRequestPromise = (async (): Promise<ResolvedRequestResult> => {
-				if (config.resolveRequest) {
-					try {
-						const rawReq = config.resolveRequest({
-							context: getState().context,
-							request: callMeta?.request,
-							channel
-						})
-						const resolved = isPromiseLike(rawReq) ? await rawReq : rawReq
-						if (resolved && typeof resolved === 'object') {
-							const {
-								correlationId: reqCorr,
-								requestId: reqId,
-								...info
-							} = resolved
-							if (reqCorr && cachedCorrelationId === undefined) {
-								cachedCorrelationId = reqCorr
-							}
-							return {
-								...(Object.keys(info).length > 0 ? { requestInfo: info } : {}),
-								...(reqId ? { requestId: reqId } : {}),
-								...(reqCorr ? { correlationId: reqCorr } : {})
-							}
-						}
-						return {}
-					} catch (err) {
-						return { error: err }
-					}
-				}
-				if (callMeta?.request) {
-					const { method, path, headers } = callMeta.request
-					const headerReqId = headers?.get('x-request-id') ?? undefined
-					const userAgent = headers?.get('user-agent') ?? undefined
-					const info: AuditRequestInfo = {
-						...(method ? { method } : {}),
-						...(path ? { path } : {}),
-						...(userAgent ? { userAgent } : {})
+		const resolveRequest = async (): Promise<ResolvedRequestResult> => {
+			if (config.resolveRequest) {
+				try {
+					const resolved = await config.resolveRequest({
+						context: getState().context,
+						request: callMeta?.request,
+						channel
+					})
+					if (!resolved || typeof resolved !== 'object') return {}
+					const { correlationId, requestId, ...info } = resolved
+					if (correlationId && cachedCorrelationId === undefined) {
+						cachedCorrelationId = correlationId
 					}
 					return {
 						...(Object.keys(info).length > 0 ? { requestInfo: info } : {}),
-						...(headerReqId ? { requestId: headerReqId } : {})
+						...(requestId ? { requestId } : {}),
+						...(correlationId ? { correlationId } : {})
 					}
+				} catch (error) {
+					return { error }
 				}
-				return {}
-			})()
+			}
+			if (!callMeta?.request) return {}
+			const { method, path, headers } = callMeta.request
+			const requestId = headers?.get('x-request-id') || undefined
+			const userAgent = headers?.get('user-agent') || undefined
+			const info: AuditRequestInfo = {
+				...(method ? { method } : {}),
+				...(path ? { path } : {}),
+				...(userAgent ? { userAgent } : {})
+			}
+			return {
+				...(Object.keys(info).length > 0 ? { requestInfo: info } : {}),
+				...(requestId ? { requestId } : {})
+			}
+		}
+		const resolveTreeRequest = (): Promise<ResolvedRequestResult> => {
+			if (parent) return parent.resolveTreeRequest()
+			resolvedRequestPromise ??= resolveRequest()
 			return resolvedRequestPromise
 		}
 
-		// Correlation chain for nested calls.
 		const childChain: ParentAuditChain = {
 			get correlationId() {
 				return resolveBaseCorrelationId()
 			},
 			channel,
-			depth: depth,
+			depth,
 			rootEventId: enabled
 				? (parent?.rootEventId ?? eventId)
 				: parent?.rootEventId,
@@ -633,16 +500,15 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 			resolveTreeRequest
 		}
 
-		// Track admission lifetime for `shutdown()` drain.
+		// Admission lifetime for the `shutdown()` drain.
 		let releaseAdmission: (() => void) | undefined
-		let admitted = false
-		if (!terminated) {
-			admitted = true
-			const done = new Promise<void>((resolve) => {
-				releaseAdmission = resolve
-			})
-			activeOperations.add(done)
-			void done.finally(() => activeOperations.delete(done))
+		const admitted = !terminated
+		if (admitted) {
+			track(
+				new Promise<void>((resolve) => {
+					releaseAdmission = resolve
+				})
+			)
 		}
 		const finish = () => {
 			const release = releaseAdmission
@@ -661,280 +527,201 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 			throw err
 		}
 
-		// Mutable handler-enrichment state for the primary event.
+		// Handler enrichment for the primary event.
 		const recorderTargets: AuditTarget[] = []
 		let recorderChanges: AuditChanges | undefined
 		let recorderReason: string | undefined
 		let recorderMetadata: Record<string, unknown> | undefined
 		let flushedSuccess = false
-		let streamOpened = false
-		let streamOpenSuppressed = false
-		let streamOpenFailed = false
+		// `settleStream` runs once; a failed open emit also ends stream auditing.
+		let streamState: 'pending' | 'suppressed' | 'opened' | 'openFailed' =
+			'pending'
 		let streamSettled = false
 
-		const redactMetadata = (
-			raw: Record<string, unknown> | undefined,
-			phaseState: { failed: boolean; error: unknown }
-		): Record<string, unknown> | undefined => {
-			if (!raw) return undefined
-			if (!redactor) return { ...raw }
+		/** Reports a failed audit stage, rethrowing in closed mode. */
+		const fail = (
+			error: unknown,
+			phase: AuditErrorPhase,
+			mode: AuditFailureMode,
+			events: readonly Event[] = []
+		): void => {
+			reportError(error, events, routeInfo, phase, getState().logger)
+			if (mode === 'closed') throw error
+		}
+
+		/** Runs one audit stage; on failure reports it, then rethrows (closed) or returns `fallback` (open). */
+		const step = async <T>(
+			phase: AuditErrorPhase,
+			mode: AuditFailureMode,
+			run: () => Promise<T>,
+			fallback: T,
+			events?: readonly Event[]
+		): Promise<T> => {
 			try {
-				return redactPlainRecord(raw, redactor)
-			} catch (err) {
-				phaseState.failed = true
-				phaseState.error = err
-				reportError(err, [], routeInfo, 'redact', getState().logger)
-				return undefined
+				return await run()
+			} catch (error) {
+				fail(error, phase, mode, events)
+				return fallback
 			}
 		}
 
-		const redactChanges = (
-			raw: AuditChanges | undefined,
-			phaseState: { failed: boolean; error: unknown }
-		): AuditChanges | undefined => {
-			if (!raw) return undefined
-			if (!redactor) return raw
-			try {
-				const out: AuditChanges = {}
-				if (raw.before !== undefined) {
-					out.before = redactPlainRecord(raw.before, redactor)
-				}
-				if (raw.after !== undefined) {
-					out.after = redactPlainRecord(raw.after, redactor)
-				}
-				if (raw.diff !== undefined) {
-					out.diff = raw.diff.map((entry) => {
-						const segments = entry.path
-							.replace(/^\//, '')
-							.split('/')
-							.map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'))
-						const key = segments[segments.length - 1] ?? ''
-						const dotted = segments.join('.')
-						const maskVal = (val: unknown) =>
-							redactor === defaultRedactor
-								? defaultFieldRedactor(val, key, dotted)
-								: redactor(val)
-						return {
-							path: entry.path,
-							op: entry.op,
-							...(entry.before !== undefined
-								? { before: maskVal(entry.before) }
-								: {}),
-							...(entry.after !== undefined
-								? { after: maskVal(entry.after) }
-								: {})
-						}
-					})
-				}
-				return out
-			} catch (err) {
-				phaseState.failed = true
-				phaseState.error = err
-				reportError(err, [], routeInfo, 'redact', getState().logger)
-				return undefined
-			}
-		}
-
-		const redactInput = (
-			raw: unknown,
-			phaseState: { failed: boolean; error: unknown }
-		): unknown => {
-			if (!redactor) return raw
-			try {
-				return redactor(raw)
-			} catch (err) {
-				phaseState.failed = true
-				phaseState.error = err
-				reportError(err, [], routeInfo, 'redact', getState().logger)
-				return undefined
-			}
-		}
-
-		const buildEvent = async (buildParams: {
+		const buildEvent = async (params: {
 			id: string
 			action: string
 			outcome: AuditOutcome
+			mode: AuditFailureMode
 			reasonCode?: string | undefined
 			reason?: string | undefined
 			streamPhase?: AuditStreamPhase | undefined
-			parentOverride?: string | undefined
-			rootOverride?: string | undefined
+			/** Mid-stream events link to this invocation's open event instead of its parent. */
+			linkToOpen?: boolean
 			adHoc?: AuditAdHocEvent<Record<string, unknown>> | undefined
-			mode: AuditFailureMode
-		}): Promise<{
-			event: AuditEvent<Record<string, unknown>> | null
-			failedError?: unknown
-		}> => {
-			const state = getState()
-			const { context, input, span, logger, middlewarePassed, handlerEntered } =
-				state
-			const phaseState: { failed: boolean; error: unknown } = {
-				failed: false,
-				error: undefined
-			}
+		}): Promise<Event | null> => {
+			const { mode, adHoc } = params
+			const { context, input, span, middlewarePassed, handlerEntered } =
+				getState()
 
-			// 1. Resolve actor (+ optional tenantId)
-			let actor: AuditActor = ANONYMOUS_ACTOR
-			let tenantId: string | undefined
-			try {
-				const rawActor = config.resolveActor({
-					procedure: procedureKey,
-					name: routeName,
-					meta,
-					handlerStarted: handlerEntered,
-					contextReady: middlewarePassed,
-					context
-				})
-				const resolved = isPromiseLike(rawActor) ? await rawActor : rawActor
-				if (resolved && typeof resolved === 'object') {
+			const resolvedActor = await step(
+				'resolve',
+				mode,
+				async (): Promise<{
+					actor?: AuditActor
+					tenantId?: string | undefined
+				}> => {
+					const resolved = await config.resolveActor({
+						procedure: procedureKey,
+						name: routeName,
+						meta,
+						handlerStarted: handlerEntered,
+						contextReady: middlewarePassed,
+						context
+					})
+					if (!resolved || typeof resolved !== 'object') return {}
 					if ('actor' in resolved && resolved.actor) {
-						actor = resolved.actor
-						tenantId = resolved.tenantId
-					} else if ('id' in resolved && 'type' in resolved) {
-						actor = resolved
+						return { actor: resolved.actor, tenantId: resolved.tenantId }
 					}
-				}
-			} catch (err) {
-				phaseState.failed = true
-				phaseState.error = err
-				reportError(err, [], routeInfo, 'resolve', logger)
-				if (buildParams.mode === 'closed') {
-					return { event: null, failedError: err }
-				}
+					if ('id' in resolved && 'type' in resolved) {
+						return { actor: resolved }
+					}
+					return {}
+				},
+				{}
+			)
+			// A fresh object per event, so a sink mutating one event cannot leak into the next.
+			const actor = resolvedActor.actor ?? {
+				id: 'anonymous',
+				type: 'anonymous'
 			}
-			if (buildParams.adHoc?.tenantId !== undefined) {
-				tenantId = buildParams.adHoc.tenantId
-			}
+			const tenantId =
+				adHoc?.tenantId !== undefined ? adHoc.tenantId : resolvedActor.tenantId
 
-			// 2. Resolve request & correlation metadata (shared once across a nested call tree)
-			const reqResolved = await resolveTreeRequest()
-			if (reqResolved.error !== undefined) {
-				phaseState.failed = true
-				phaseState.error = reqResolved.error
-				reportError(reqResolved.error, [], routeInfo, 'resolve', logger)
-				if (buildParams.mode === 'closed') {
-					return { event: null, failedError: reqResolved.error }
-				}
-			}
-			const requestInfo = reqResolved.requestInfo
-			const requestId = reqResolved.requestId
+			const request = await resolveTreeRequest()
+			if (request.error !== undefined) fail(request.error, 'resolve', mode)
 			const correlationId = resolveBaseCorrelationId()
 			const trace = spanIdsOf(span)
 
-			// 3. Resolve declarative route targets & metadata (only after middlewarePassed)
+			// Declarative route selectors run only once builder middleware passed.
 			const targets: AuditTarget[] = []
-			let mergedMeta: Record<string, unknown> | undefined
-
-			if (buildParams.adHoc) {
-				targets.push(...normalizeTargets(buildParams.adHoc.targets))
-				if (buildParams.adHoc.metadata) {
-					mergedMeta = { ...buildParams.adHoc.metadata }
-				}
+			let metadata: Record<string, unknown> | undefined
+			if (adHoc) {
+				targets.push(...normalizeTargets(adHoc.targets))
+				if (adHoc.metadata) metadata = { ...adHoc.metadata }
 			} else {
-				if (routeAudit.mode === 'enabled' && middlewarePassed) {
-					if (routeAudit.target !== undefined) {
-						try {
-							const rawTarget =
-								typeof routeAudit.target === 'function'
-									? routeAudit.target({ input, context })
-									: routeAudit.target
-							const resolvedTarget = isPromiseLike(rawTarget)
-								? await rawTarget
-								: rawTarget
-							targets.push(...normalizeTargets(resolvedTarget))
-						} catch (err) {
-							phaseState.failed = true
-							phaseState.error = err
-							reportError(err, [], routeInfo, 'resolve', logger)
-							if (buildParams.mode === 'closed') {
-								return { event: null, failedError: err }
-							}
-						}
+				if (route && middlewarePassed) {
+					const { target, metadata: routeMetadata } = routeAudit
+					if (target !== undefined) {
+						const resolved = await step(
+							'resolve',
+							mode,
+							async () =>
+								normalizeTargets(
+									await (typeof target === 'function'
+										? target({ input, context })
+										: target)
+								),
+							[]
+						)
+						targets.push(...resolved)
 					}
-					if (routeAudit.metadata !== undefined) {
-						try {
-							const rawMeta =
-								typeof routeAudit.metadata === 'function'
-									? routeAudit.metadata({ input, context })
-									: routeAudit.metadata
-							const resolvedMeta = isPromiseLike(rawMeta)
-								? await rawMeta
-								: rawMeta
-							if (resolvedMeta && isPlainObject(resolvedMeta)) {
-								mergedMeta = { ...resolvedMeta }
-							}
-						} catch (err) {
-							phaseState.failed = true
-							phaseState.error = err
-							reportError(err, [], routeInfo, 'resolve', logger)
-							if (buildParams.mode === 'closed') {
-								return { event: null, failedError: err }
-							}
-						}
+					if (routeMetadata !== undefined) {
+						metadata = await step(
+							'resolve',
+							mode,
+							async () => {
+								const resolved = await (typeof routeMetadata === 'function'
+									? routeMetadata({ input, context })
+									: routeMetadata)
+								return resolved && isPlainObject(resolved)
+									? { ...resolved }
+									: undefined
+							},
+							undefined
+						)
 					}
 				}
-				if (recorderTargets.length > 0) targets.push(...recorderTargets)
-				if (recorderMetadata) {
-					mergedMeta = { ...mergedMeta, ...recorderMetadata }
-				}
+				targets.push(...recorderTargets)
+				if (recorderMetadata) metadata = { ...metadata, ...recorderMetadata }
 			}
 
-			// 4. Redact metadata, changes, and opt-in input
-			const safeMeta = redactMetadata(mergedMeta, phaseState)
-			if (phaseState.failed && buildParams.mode === 'closed') {
-				return { event: null, failedError: phaseState.error }
-			}
-			const rawChanges = buildParams.adHoc
-				? buildParams.adHoc.changes
-				: recorderChanges
-			const safeChanges = redactChanges(rawChanges, phaseState)
-			if (phaseState.failed && buildParams.mode === 'closed') {
-				return { event: null, failedError: phaseState.error }
-			}
+			const safeMetadata =
+				metadata && redactor
+					? await step(
+							'redact',
+							mode,
+							async () => redactPlainRecord(metadata, redactor),
+							undefined
+						)
+					: metadata
+			const changes = adHoc ? adHoc.changes : recorderChanges
+			const safeChanges =
+				changes && redactor
+					? await step(
+							'redact',
+							mode,
+							async () => redactChanges(changes, redactor),
+							undefined
+						)
+					: changes
+			const capturesInput =
+				!adHoc && route?.captureInput === true && middlewarePassed
+			const capturedInput =
+				capturesInput && redactor
+					? await step('redact', mode, async () => redactor(input), undefined)
+					: input
 
-			let capturedInput: unknown
-			const hasCapturedInput =
-				!buildParams.adHoc &&
-				routeAudit.mode === 'enabled' &&
-				routeAudit.captureInput &&
-				middlewarePassed
-			if (hasCapturedInput) {
-				capturedInput = redactInput(input, phaseState)
-				if (phaseState.failed && buildParams.mode === 'closed') {
-					return { event: null, failedError: phaseState.error }
-				}
-			}
-
-			const parentEventId = buildParams.parentOverride ?? parent?.parentEventId
-			const rootEventId = buildParams.rootOverride ?? parent?.rootEventId
-			const durationMs = Math.round((performance.now() - startedAt) * 100) / 100
-			const finalReason = buildParams.adHoc
-				? buildParams.adHoc.reason
-				: (buildParams.reason ?? recorderReason)
-
-			const event: AuditEvent<Record<string, unknown>> = {
+			const link = params.linkToOpen ? childChain : parent
+			const reason = adHoc ? adHoc.reason : (params.reason ?? recorderReason)
+			const event: Event = {
 				schemaVersion: 1,
-				eventId: buildParams.id,
+				eventId: params.id,
 				timestamp: new Date().toISOString(),
-				action: buildParams.action,
-				outcome: buildParams.outcome,
-				...(buildParams.reasonCode !== undefined
-					? { reasonCode: buildParams.reasonCode }
+				action: params.action,
+				outcome: params.outcome,
+				...(params.reasonCode !== undefined
+					? { reasonCode: params.reasonCode }
 					: {}),
-				...(finalReason !== undefined ? { reason: finalReason } : {}),
+				...(reason !== undefined ? { reason } : {}),
 				actor,
 				...(tenantId !== undefined ? { tenantId } : {}),
 				targets,
 				...(safeChanges !== undefined ? { changes: safeChanges } : {}),
-				...(hasCapturedInput ? { input: capturedInput } : {}),
+				...(capturesInput ? { input: capturedInput } : {}),
 				channel,
-				...(requestInfo !== undefined ? { request: requestInfo } : {}),
+				...(request.requestInfo !== undefined
+					? { request: request.requestInfo }
+					: {}),
 				correlation: {
 					correlationId,
-					...(requestId !== undefined ? { requestId } : {}),
+					...(request.requestId !== undefined
+						? { requestId: request.requestId }
+						: {}),
 					...(trace ? { traceId: trace.traceId, spanId: trace.spanId } : {}),
-					...(rootEventId !== undefined ? { rootEventId } : {}),
-					...(parentEventId !== undefined ? { parentEventId } : {}),
+					...(link?.rootEventId !== undefined
+						? { rootEventId: link.rootEventId }
+						: {}),
+					...(link?.parentEventId !== undefined
+						? { parentEventId: link.parentEventId }
+						: {}),
 					depth
 				},
 				route: {
@@ -942,158 +729,71 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 					procedure: procedureKey,
 					stream,
 					tags: [...tags],
-					...(buildParams.streamPhase !== undefined
-						? { streamPhase: buildParams.streamPhase }
+					...(params.streamPhase !== undefined
+						? { streamPhase: params.streamPhase }
 						: {})
 				},
-				durationMs,
+				durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
 				handlerStarted: handlerEntered,
-				...(safeMeta !== undefined ? { metadata: safeMeta } : {})
+				...(safeMetadata !== undefined ? { metadata: safeMetadata } : {})
 			}
 
-			// 5. beforeEmit hook
-			if (config.beforeEmit) {
-				try {
-					const transformed = config.beforeEmit(event)
-					const finalEvent = isPromiseLike(transformed)
-						? await transformed
-						: transformed
-					return { event: finalEvent }
-				} catch (err) {
-					reportError(err, [event], routeInfo, 'beforeEmit', logger)
-					if (buildParams.mode === 'closed') {
-						return { event: null, failedError: err }
-					}
-					return { event: null }
-				}
-			}
-
-			return { event }
+			const { beforeEmit } = config
+			if (!beforeEmit) return event
+			return step('beforeEmit', mode, async () => beforeEmit(event), null, [
+				event
+			])
 		}
 
-		const dispatchEvents = async (
-			events: readonly AuditEvent<Record<string, unknown>>[],
-			options: {
-				sink: AuditSinkFn<Record<string, unknown>>
-				phase: AuditErrorPhase
-				mode: AuditFailureMode
-				alwaysThrow?: boolean
-			}
-		): Promise<void> => {
-			if (events.length === 0) return
+		/** Builds one event and writes it; returns the written event, or undefined when dropped. */
+		const emit = async (
+			params: Parameters<typeof buildEvent>[0],
+			destination: { sink?: Sink; phase?: AuditErrorPhase } = {}
+		): Promise<Event | undefined> => {
+			const event = await buildEvent(params)
+			if (!event) return undefined
+			const events = [event]
+			const phase = destination.phase ?? 'sink'
 			if (terminated && !admitted) {
 				const err = new ORPCError('SERVICE_UNAVAILABLE', {
 					message: 'Audit runtime has shut down'
 				})
-				reportError(err, events, routeInfo, 'shutdown', getState().logger)
-				if (options.alwaysThrow || options.mode === 'closed') throw err
-				return
+				fail(err, 'shutdown', params.mode, events)
+				return event
 			}
-			const writeTask = Promise.resolve().then(() => options.sink(events))
+			const write = destination.sink ?? writeToSink
+			const task = Promise.resolve().then(() => write(events))
+			track(task)
 			try {
-				await trackPromise(writeTask)
+				await task
 			} catch (err) {
-				reportError(err, events, routeInfo, options.phase, getState().logger)
-				if (options.alwaysThrow || options.mode === 'closed') {
-					throw err
-				}
+				fail(err, phase, params.mode, events)
 			}
+			return event
 		}
 
-		const routeAction =
-			routeAudit.mode === 'enabled' ? routeAudit.action : routeName
-
-		const buildAndDispatch = async (
-			buildParams: Parameters<typeof buildEvent>[0],
-			dispatch: {
-				sink?: AuditSinkFn<Record<string, unknown>>
-				phase?: AuditErrorPhase
-				alwaysThrow?: boolean
-			} = {}
-		): Promise<AuditEvent<Record<string, unknown>> | undefined> => {
-			const built = await buildEvent(buildParams)
-			if (built.failedError !== undefined) throw built.failedError
-			if (!built.event) return undefined
-			await dispatchEvents([built.event], {
-				sink: dispatch.sink ?? writeToSink,
-				phase: dispatch.phase ?? 'sink',
-				mode: buildParams.mode,
-				...(dispatch.alwaysThrow ? { alwaysThrow: true } : {})
-			})
-			return built.event
-		}
-
-		const classifyErrorForAudit = (
-			error: unknown,
-			forceDenied = false
-		): {
-			shouldEmit: boolean
-			denied: boolean
-			reasonCode: string | undefined
-		} => {
-			let denied = forceDenied
-			if (!denied) {
-				try {
-					denied = denialClassifier(error)
-				} catch {
-					denied = isDeniedAuditError(error)
-				}
+		const classifyError = (error: unknown) => {
+			let denied: boolean
+			try {
+				denied = denialClassifier(error)
+			} catch {
+				denied = isDeniedAuditError(error)
 			}
 			const reasonCode = errorCodeOf(error)
-			if (enabled) return { shouldEmit: true, denied, reasonCode }
 			const shouldEmit =
-				denied &&
-				shouldAuditDenial(routeAudit, {
-					name: routeName,
-					procedure: procedureKey,
-					error,
-					errorCode: reasonCode,
-					handlerStarted: getState().handlerEntered
-				})
+				enabled ||
+				(denied &&
+					!(stored?.enabled === false && stored.auditDenials === false) &&
+					config.auditDenials !== false &&
+					(typeof config.auditDenials !== 'function' ||
+						config.auditDenials({
+							name: routeName,
+							procedure: procedureKey,
+							error,
+							errorCode: reasonCode,
+							handlerStarted: getState().handlerEntered
+						})))
 			return { shouldEmit, denied, reasonCode }
-		}
-
-		const emitAdHoc = async (
-			adHoc: AuditAdHocEvent<Record<string, unknown>>
-		): Promise<void> => {
-			await buildAndDispatch({
-				id: globalThis.crypto.randomUUID(),
-				action: adHoc.action,
-				outcome: adHoc.outcome ?? 'success',
-				reasonCode: adHoc.reasonCode,
-				reason: adHoc.reason,
-				adHoc,
-				mode: failureMode
-			})
-		}
-
-		const flushPrimary = async (
-			customSink?: AuditSinkFn<Record<string, unknown>>
-		): Promise<AuditEvent<Record<string, unknown>> | undefined> => {
-			if (!enabled) {
-				getState().logger.warn(
-					'orpc-fn: audit.flush() called on a route that is not audited',
-					{ operation: routeName }
-				)
-				return undefined
-			}
-			const isCustom = customSink !== undefined
-			const flushMode: AuditFailureMode = isCustom ? 'closed' : failureMode
-			const event = await buildAndDispatch(
-				{
-					id: eventId,
-					action: routeAction,
-					outcome: 'success',
-					mode: flushMode
-				},
-				{
-					...(customSink ? { sink: customSink } : {}),
-					phase: 'flush',
-					alwaysThrow: isCustom
-				}
-			)
-			flushedSuccess = true
-			return event
 		}
 
 		const warnDisabled = (method: string) => {
@@ -1103,87 +803,76 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 			)
 		}
 
-		const recorder: AuditRecorder<Record<string, unknown>> = {
-			get enabled() {
-				return enabled
-			},
-			eventId,
-			get correlationId() {
-				return resolveBaseCorrelationId()
-			},
-			target(target) {
-				if (!enabled) {
-					warnDisabled('target')
-					return
-				}
-				recorderTargets.push(...normalizeTargets(target))
-			},
-			changes(changes) {
-				if (!enabled) {
-					warnDisabled('changes')
-					return
-				}
-				recorderChanges = changes
-			},
-			reason(reason) {
-				if (!enabled) {
-					warnDisabled('reason')
-					return
-				}
-				recorderReason = reason
-			},
-			metadata(fields) {
-				if (!enabled) {
-					warnDisabled('metadata')
-					return
-				}
-				recorderMetadata = { ...recorderMetadata, ...fields }
-			},
-			emit: emitAdHoc,
-			flush: flushPrimary
-		}
-
-		const detachedRecorder: AuditRecorder<Record<string, unknown>> = {
-			enabled: false,
-			eventId,
-			get correlationId() {
-				return resolveBaseCorrelationId()
-			},
-			target() {},
-			changes() {},
-			reason() {},
-			metadata() {},
-			emit: emitAdHoc,
-			async flush() {
+		const flushPrimary = async (customSink?: Sink) => {
+			if (!enabled) {
+				warnDisabled('flush')
 				return undefined
 			}
-		}
-
-		const settle = async ({
-			success,
-			error
-		}: {
-			success: boolean
-			error?: unknown
-		}): Promise<void> => {
-			if (rejectedAtAdmission) return
-			if (success) {
-				if (!enabled || flushedSuccess) return
-				await buildAndDispatch({
+			// A transaction-bound sink always fails closed so the transaction rolls back.
+			const event = await emit(
+				{
 					id: eventId,
 					action: routeAction,
 					outcome: 'success',
-					mode: failureMode
-				})
-				return
+					mode: customSink ? 'closed' : failureMode
+				},
+				{ ...(customSink ? { sink: customSink } : {}), phase: 'flush' }
+			)
+			flushedSuccess = true
+			return event
+		}
+
+		/** `attached: false` is the silent no-op recorder `fnLive` hands to snapshot reruns. */
+		const createRecorder = (
+			attached: boolean
+		): AuditRecorder<Record<string, unknown>> => {
+			const active = attached && enabled
+			const canEdit = (method: string): boolean => {
+				if (attached && !active) warnDisabled(method)
+				return active
 			}
+			return {
+				enabled: active,
+				eventId,
+				get correlationId() {
+					return resolveBaseCorrelationId()
+				},
+				target(target) {
+					if (canEdit('target'))
+						recorderTargets.push(...normalizeTargets(target))
+				},
+				changes(changes) {
+					if (canEdit('changes')) recorderChanges = changes
+				},
+				reason(reason) {
+					if (canEdit('reason')) recorderReason = reason
+				},
+				metadata(fields) {
+					if (canEdit('metadata')) {
+						recorderMetadata = { ...recorderMetadata, ...fields }
+					}
+				},
+				emit: async (adHoc) => {
+					await emit({
+						id: globalThis.crypto.randomUUID(),
+						action: adHoc.action,
+						outcome: adHoc.outcome ?? 'success',
+						reasonCode: adHoc.reasonCode,
+						reason: adHoc.reason,
+						adHoc,
+						mode: failureMode
+					})
+				},
+				flush: attached ? flushPrimary : async () => undefined
+			}
+		}
 
-			const { shouldEmit, denied, reasonCode } = classifyErrorForAudit(error)
+		const settleFailure = async (error: unknown): Promise<void> => {
+			const { shouldEmit, denied, reasonCode } = classifyError(error)
 			if (!shouldEmit) return
-
-			// If a `'success'` flush already persisted under `eventId`, allocate a fresh
-			// `eventId` for the post-flush failure so deduplicating sinks keep both records.
-			await buildAndDispatch({
+			// After a `'success'` flush persisted `eventId`, the failure gets a fresh
+			// ID so deduplicating sinks keep both records.
+			await emit({
 				id: flushedSuccess ? globalThis.crypto.randomUUID() : eventId,
 				action: routeAction,
 				outcome: denied ? 'denied' : 'failed',
@@ -1192,86 +881,63 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 			})
 		}
 
-		const suppressStreamOpen = (): void => {
-			streamOpenSuppressed = true
-		}
-
-		const markStreamOpened = async (): Promise<void> => {
-			if (streamOpened || streamOpenSuppressed) return
-			streamOpened = true
-			if (!enabled || flushedSuccess) return
-			try {
-				await buildAndDispatch({
+		return {
+			childChain,
+			recorder: createRecorder(true),
+			get detachedRecorder() {
+				return createRecorder(false)
+			},
+			finish,
+			checkAdmission,
+			settle: async ({ success, error }) => {
+				if (rejectedAtAdmission) return
+				if (!success) return settleFailure(error)
+				if (!enabled || flushedSuccess) return
+				await emit({
 					id: eventId,
 					action: routeAction,
 					outcome: 'success',
-					streamPhase: 'open',
 					mode: failureMode
 				})
-			} catch (err) {
-				streamOpenFailed = true
-				throw err
-			}
-		}
-
-		const settleStream = async (
-			error?: unknown,
-			revoked = false
-		): Promise<void> => {
-			if (streamSettled || rejectedAtAdmission || streamOpenFailed) return
-			streamSettled = true
-			if (error === undefined) return
-
-			const { shouldEmit, denied, reasonCode } = classifyErrorForAudit(
-				error,
-				revoked
-			)
-			if (!shouldEmit) return
-
-			if (!streamOpened) {
-				// Pre-open failure or `authFn` denial on first `.next()`.
-				await buildAndDispatch({
-					id: flushedSuccess ? globalThis.crypto.randomUUID() : eventId,
+			},
+			markStreamOpened: async () => {
+				if (streamState !== 'pending') return
+				streamState = 'opened'
+				if (!enabled || flushedSuccess) return
+				try {
+					await emit({
+						id: eventId,
+						action: routeAction,
+						outcome: 'success',
+						streamPhase: 'open',
+						mode: failureMode
+					})
+				} catch (err) {
+					streamState = 'openFailed'
+					throw err
+				}
+			},
+			suppressStreamOpen: () => {
+				if (streamState === 'pending') streamState = 'suppressed'
+			},
+			settleStream: async (error) => {
+				if (streamSettled || rejectedAtAdmission) return
+				if (streamState === 'openFailed') return
+				streamSettled = true
+				if (error === undefined) return
+				if (streamState !== 'opened') return settleFailure(error)
+				const { shouldEmit, denied, reasonCode } = classifyError(error)
+				if (!shouldEmit) return
+				await emit({
+					id: globalThis.crypto.randomUUID(),
 					action: routeAction,
 					outcome: denied ? 'denied' : 'failed',
 					reasonCode,
-					mode: failureMode
+					streamPhase: denied ? 'revoked' : 'error',
+					linkToOpen: true,
+					mode: 'open'
 				})
-				return
 			}
-
-			// Mid-stream revocation or error: allocate a fresh event ID linked to the open event.
-			await buildAndDispatch({
-				id: globalThis.crypto.randomUUID(),
-				action: routeAction,
-				outcome: denied ? 'denied' : 'failed',
-				reasonCode,
-				streamPhase: denied || revoked ? 'revoked' : 'error',
-				parentOverride: enabled ? eventId : parent?.parentEventId,
-				rootOverride: enabled
-					? (parent?.rootEventId ?? eventId)
-					: parent?.rootEventId,
-				mode: 'open'
-			})
-		}
-
-		return {
-			eventId,
-			get correlationId() {
-				return resolveBaseCorrelationId()
-			},
-			channel,
-			depth,
-			childChain,
-			enabled,
-			recorder,
-			detachedRecorder,
-			finish,
-			checkAdmission,
-			settle,
-			markStreamOpened,
-			suppressStreamOpen,
-			settleStream
 		}
 	}
 
@@ -1280,11 +946,11 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 		terminated = true
 		shutdownPromise = (async () => {
 			await beforeDrain()
-			// Drain all already-admitted in-flight invocations and any writes they spawned.
 			while (activeOperations.size > 0) {
 				await Promise.allSettled([...activeOperations])
 			}
 			const shutdownRoute = { name: 'shutdown', procedure: 'internal' }
+			// A throwing `onError` during shutdown is swallowed: there is no route logger here.
 			const noopLogger: FnLogger = {
 				debug() {},
 				info() {},
@@ -1312,8 +978,5 @@ export function createAuditRuntime(config: RuntimeAuditConfig): AuditRuntime {
 		return shutdownPromise
 	}
 
-	return {
-		beginInvocation,
-		shutdown
-	}
+	return { beginInvocation, shutdown }
 }

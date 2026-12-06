@@ -4,7 +4,7 @@ import type {
 	FnDefinition,
 	FnRouteAudit,
 	GuardOptions,
-	MaybePromise,
+	GuardResolvers,
 	ProcedureOption
 } from '../types.js'
 import type {
@@ -99,13 +99,11 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 				summary?: string
 				description?: string
 				meta?: TDef['meta']
-				guardResolvers?: {
-					[K in keyof TDef['guards']]?: (params: {
-						input: z.output<TInputSchema>
-						context: TDef['procedures'][NoInfer<TKey>]['current']
-						signal: AbortSignal | undefined
-					}) => MaybePromise<GuardOptions<TDef['guards']>[K]>
-				}
+				guardResolvers?: GuardResolvers<
+					TDef['guards'],
+					z.output<TInputSchema>,
+					TDef['procedures'][NoInfer<TKey>]['current']
+				>
 				audit?: FnRouteAudit<TDef, z.output<TInputSchema>, NoInfer<TKey>>
 			}
 	): ScopedChangeBus<TDef, TInputSchema, TEventSchema, TKey, TScopeEvent> => {

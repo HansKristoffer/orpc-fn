@@ -42,6 +42,13 @@ export type InvalidationEvent<
 		: unknown)
 }[keyof TEvents & string]
 
+/** Each source's event type, by domain. */
+type SourceEvents<TSources> = {
+	[K in keyof TSources]: TSources[K] extends StreamProcedure<infer TEvent>
+		? TEvent
+		: never
+}
+
 const DEFAULT_MAX_QUEUE_SIZE = 1000
 
 /**
@@ -85,35 +92,17 @@ export async function* invalidationStream<
 	}
 	events?: {
 		[K in keyof TExtras]: (
-			value: NoInfer<
-				TSources[K & keyof TSources] extends StreamProcedure<infer TEvent>
-					? TEvent
-					: never
-			>
+			value: NoInfer<SourceEvents<TSources>[K & keyof TSources]>
 		) => TExtras[K] | undefined
 	}
 	/** Maximum distinct queued events before dropping the oldest (default 1000). */
 	maxQueueSize?: number
 }): AsyncGenerator<
-	InvalidationEvent<
-		{
-			[K in keyof TSources]: TSources[K] extends StreamProcedure<infer TEvent>
-				? TEvent
-				: never
-		},
-		TExtras
-	>,
+	InvalidationEvent<SourceEvents<TSources>, TExtras>,
 	void,
 	unknown
 > {
-	type Event = InvalidationEvent<
-		{
-			[K in keyof TSources]: TSources[K] extends StreamProcedure<infer TEvent>
-				? TEvent
-				: never
-		},
-		TExtras
-	>
+	type Event = InvalidationEvent<SourceEvents<TSources>, TExtras>
 	const maxQueueSize = positiveInteger(
 		options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE,
 		'maxQueueSize'

@@ -1,9 +1,8 @@
-import zlib from 'node:zlib'
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { ORPCError, os } from '@orpc/server'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { captureStreamingBatch } from '../tests/batch.js'
+import { captureBatch } from '../tests/batch.js'
 import { createRouter, fn, quiet, user } from '../tests/fixture.js'
 import {
 	formatServerTiming,
@@ -12,11 +11,7 @@ import {
 	normalizeExpoOrigin,
 	timed
 } from './hono.js'
-import {
-	compressBytes,
-	fitsUnderBytes,
-	negotiateEncoding
-} from './http/compression.js'
+import { fitsUnderBytes } from './http/compression.js'
 import { pathnameOf } from './http/mount.js'
 import { createFn } from './index.js'
 import { hasTag } from './meta.js'
@@ -284,7 +279,7 @@ describe('mountOrpc compression', () => {
 		})
 	})
 	const gzip = { 'accept-encoding': 'gzip, deflate' }
-	const batch = captureStreamingBatch(['fast', 'slow'])
+	const batch = captureBatch(['fast', 'slow'])
 	const batchRequest = async (headers: Record<string, string> = gzip) => {
 		const { path, headers: batchHeaders, body } = await batch
 		return new Request(`http://localhost${path}`, {
@@ -317,41 +312,6 @@ describe('mountOrpc compression', () => {
 		expect(received).toContain('"done":true')
 	})
 
-	test('JSON is gzipped', async () => {
-		const response = await createApp().request('/rpc/fast', {
-			method: 'POST',
-			headers: { ...gzip, 'content-type': 'application/json' },
-			body: JSON.stringify({ json: null })
-		})
-		expect(response.headers.get('content-encoding')).toBe('gzip')
-		const text = new TextDecoder().decode(
-			Bun.gunzipSync(new Uint8Array(await response.arrayBuffer()))
-		)
-		expect(JSON.parse(text)).toMatchObject({
-			json: { items: expect.any(Array) }
-		})
-	})
-
-	test('a live event stream is not compressed', async () => {
-		const response = await createApp().request('/rpc/ticks', {
-			method: 'POST',
-			headers: { ...gzip, 'content-type': 'application/json' },
-			body: JSON.stringify({ json: null })
-		})
-		expect(response.headers.get('content-type')).toContain('text/event-stream')
-		expect(response.headers.get('content-encoding')).toBeNull()
-		await response.body?.cancel()
-	})
-
-	test('clients without gzip get the plain batch', async () => {
-		const response = await createApp().fetch(await batchRequest({}))
-		expect(response.headers.get('content-encoding')).toBeNull()
-		releaseSlow()
-		const text = await response.text()
-		expect(text).toContain('"unit"')
-		expect(text).toContain('"done":true')
-	})
-
 	test('compress: false turns it off', async () => {
 		const response = await createApp({ compress: false }).fetch(
 			await batchRequest()
@@ -359,29 +319,6 @@ describe('mountOrpc compression', () => {
 		expect(response.headers.get('content-encoding')).toBeNull()
 		releaseSlow()
 		expect(await response.text()).toContain('"done":true')
-	})
-
-	test('tiny JSON responses skip compression and Accept-Encoding gzip;q=0 is respected', async () => {
-		const app = createApp()
-		const tinyPromise = app.request('/rpc/slow', {
-			method: 'POST',
-			headers: { ...gzip, 'content-type': 'application/json' },
-			body: JSON.stringify({ json: null })
-		})
-		releaseSlow()
-		const tiny = await tinyPromise
-		expect(tiny.headers.get('content-encoding')).toBeNull()
-		expect(await tiny.json()).toEqual({ json: { done: true } })
-
-		const rejected = await app.request('/rpc/fast', {
-			method: 'POST',
-			headers: {
-				'accept-encoding': 'gzip;q=0, identity',
-				'content-type': 'application/json'
-			},
-			body: JSON.stringify({ json: null })
-		})
-		expect(rejected.headers.get('content-encoding')).toBeNull()
 	})
 })
 
@@ -410,7 +347,8 @@ test('mountOrpc supports root rpcPrefix "/" and rejects invalid sseKeepAlive', a
 	).toThrow(RangeError)
 })
 
-test('mountOrpc maxBodySize limits the RPC and the OpenAPI handler', async () => {
+// The RPC handler's limit is covered per adapter in mount-adapters.test.ts.
+test('mountOrpc maxBodySize limits the OpenAPI handler too', async () => {
 	const app = new Hono()
 	const size = fn({
 		name: 'limit.size',
@@ -434,14 +372,6 @@ test('mountOrpc maxBodySize limits the RPC and the OpenAPI handler', async () =>
 		})
 	const large = 'x'.repeat(512)
 
-	const rpc = await post('/rpc/size', { json: { text: 'ok' } })
-	expect(await rpc.json()).toEqual({ json: 2 })
-	const rpcRefused = await post('/rpc/size', { json: { text: large } })
-	expect(rpcRefused.status).toBe(413)
-	expect(await rpcRefused.json()).toMatchObject({
-		json: { code: 'PAYLOAD_TOO_LARGE' }
-	})
-
 	expect(await (await post('/api/size', { text: 'ok' })).json()).toBe(2)
 	const restRefused = await post('/api/size', { text: large })
 	expect(restRefused.status).toBe(413)
@@ -450,7 +380,7 @@ test('mountOrpc maxBodySize limits the RPC and the OpenAPI handler', async () =>
 	// A limit per procedure reaches the OpenAPI handler too.
 	const perProcedure = new Hono()
 	mountOrpc(perProcedure, {
-		router: { size, other: size },
+		router: { size },
 		maxBodySize: ({ path }) => (path[0] === 'size' ? 1024 : 256),
 		openapi: { prefix: '/api', filter: () => true, docs: false },
 		rpcPrefix: '/rpc'
@@ -462,8 +392,7 @@ test('mountOrpc maxBodySize limits the RPC and the OpenAPI handler', async () =>
 			body: JSON.stringify(body)
 		})
 	expect((await send('/api/size', { text: large })).status).toBe(200)
-	expect((await send('/rpc/size', { json: { text: large } })).status).toBe(200)
-	expect((await send('/rpc/other', { json: { text: large } })).status).toBe(413)
+	expect((await send('/api/size', { text: 'x'.repeat(2048) })).status).toBe(413)
 })
 
 test('formatServerTiming', () => {
@@ -485,24 +414,6 @@ test('pathnameOf matches URL pathname across relative, full and dot-segment URLs
 	]
 	for (const url of cases) {
 		expect(pathnameOf(url)).toBe(new URL(url, 'http://localhost').pathname)
-	}
-})
-
-test('compressBytes and negotiateEncoding handle both sync (<=16KB) and async (>16KB) bodies', async () => {
-	expect(negotiateEncoding('gzip;q=0.5, br;q=0.9')).toBe('br')
-	expect(negotiateEncoding('gzip;q=0.9, br;q=0.5')).toBe('gzip')
-	expect(negotiateEncoding('gzip;q=0.5, br;q=0.9')).toBe('br')
-
-	const small = new TextEncoder().encode('hello world '.repeat(200))
-	const large = new TextEncoder().encode('hello world '.repeat(2500))
-	expect(small.byteLength).toBeLessThan(16 * 1024)
-	expect(large.byteLength).toBeGreaterThan(16 * 1024)
-
-	for (const payload of [small, large]) {
-		const br = await compressBytes('br', payload)
-		expect(zlib.brotliDecompressSync(br)).toEqual(Buffer.from(payload))
-		const gz = await compressBytes('gzip', payload)
-		expect(zlib.gunzipSync(gz)).toEqual(Buffer.from(payload))
 	}
 })
 

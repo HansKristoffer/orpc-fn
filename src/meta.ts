@@ -64,6 +64,8 @@ export type StoredFnMeta = {
 	dynamicGuards?: readonly string[]
 	/** Serializable audit declaration, when the route explicitly set `audit`. */
 	audit?: StoredAuditMeta
+	/** The route's factory configured `createFn({ audit })`. */
+	auditEnabled?: true
 }
 
 export type FnMeta<

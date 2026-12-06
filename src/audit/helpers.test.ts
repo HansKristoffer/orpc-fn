@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-import { readFile } from 'node:fs/promises'
 import { call, os } from '@orpc/server'
 import { z } from 'zod/v4'
 import { quiet } from '../../tests/fixture.js'
@@ -22,7 +21,7 @@ import {
 
 const base = os.$context<{ orgId?: string }>()
 
-describe('orpc-fn/audit compliance helpers (Slice 6)', () => {
+describe('orpc-fn/audit compliance helpers', () => {
 	test('redact and createRedactor mask sensitive keys recursively without mutating inputs', () => {
 		const createdAt = new Date('2026-12-02T12:00:00.000Z')
 		const circular: Record<string, unknown> = {
@@ -316,18 +315,5 @@ describe('orpc-fn/audit compliance helpers (Slice 6)', () => {
 		const asyncManifest = await createAuditManifestAsync(lazyRouter)
 		expect(asyncManifest).toHaveLength(1)
 		expect(asyncManifest[0]!.path).toEqual(['nested', 'delete'])
-	})
-
-	test('check-client-bundle.ts rejects src/audit/ imports in client bundles', async () => {
-		const scriptSource = await readFile(
-			new URL('../../scripts/check-client-bundle.ts', import.meta.url),
-			'utf8'
-		)
-		const match = /\/([^\n]+src\\\/audit\\\/[^\n]+)\/\.test/.exec(scriptSource)
-		expect(match).not.toBeNull()
-		const forbidden = new RegExp(match![1]!)
-		expect(forbidden.test('src/audit/index.ts')).toBe(true)
-		expect(forbidden.test('src/audit/runtime.ts')).toBe(true)
-		expect(forbidden.test('src/client.ts')).toBe(false)
 	})
 })

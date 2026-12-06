@@ -37,16 +37,20 @@ import {
 	toValue,
 	watch
 } from 'vue'
-import { streamCall, userFacingErrorMessage } from './client.js'
+import { userFacingErrorMessage } from './client.js'
 import {
 	createInvalidationCoordinator,
-	createStreamScope,
+	createLiveEventWriter,
 	createSubscriptionRunner,
 	type InvalidationStreamOptions,
 	type LiveConnectionStatus,
-	seedQueryFn,
+	type LiveQueryCacheOptions,
+	type LiveQueryOptionsArg,
+	liveQueryOptions,
+	rawQueryOptions,
 	serializeInputKey
 } from './realtime.js'
+import { streamCall } from './stream-call.js'
 
 export type { InvalidationDomain, LiveConnectionStatus } from './realtime.js'
 
@@ -112,6 +116,9 @@ export function provideOrpc<TClient, TUtils>(
 	app.provide(orpcKey, orpc)
 }
 
+const injectedOrpc = () =>
+	hasInjectionContext() ? inject(orpcKey, null) : null
+
 const missingOrpc = () =>
 	new Error(
 		'orpc-fn/vue: no oRPC client provided. Call provideOrpc(app, { client, utils }) or pass `orpc` to the composable.'
@@ -131,7 +138,7 @@ export function useOrpc(options?: { optional?: false }): RegisteredOrpc
 export function useOrpc(options?: {
 	optional?: boolean
 }): RegisteredOrpc | null {
-	const provided = hasInjectionContext() ? inject(orpcKey, null) : null
+	const provided = injectedOrpc()
 	if (!provided && !options?.optional) throw missingOrpc()
 	return provided as RegisteredOrpc | null
 }
@@ -141,7 +148,7 @@ function useUtilsGetter<TOrpc>(
 	explicit: MaybeRefOrGetter<TOrpc> | undefined
 ): () => TOrpc {
 	if (explicit) return () => toValue(explicit)
-	const provided = hasInjectionContext() ? inject(orpcKey, null) : null
+	const provided = injectedOrpc()
 	return () => {
 		if (!provided) throw missingOrpc()
 		return provided.utils as TOrpc
@@ -315,28 +322,14 @@ export function useOrpcSubscription<
 		)
 	}
 
-	// Visibility closes the stream in both modes; only the re-open waits for `immediate`.
+	// Hiding the page closes the stream in both modes; only auto mode re-opens it.
 	watch(
-		isStreamAllowed,
-		(allowed) => {
-			if (!allowed) void runner.disconnect()
-			else if (toValue(immediate)) {
-				error.value = null
-				void runner.start()
-			}
+		[isStreamAllowed, () => toValue(immediate)],
+		([allowed, auto]) => {
+			if (allowed && auto) void runner.start()
+			else void runner.disconnect()
 		},
 		{ immediate: true }
-	)
-
-	watch(
-		() => toValue(immediate),
-		(auto) => {
-			if (!auto) void runner.disconnect()
-			else if (isStreamAllowed.value) {
-				error.value = null
-				void runner.start()
-			}
-		}
 	)
 
 	// A detached effect scope may own the stream, not just a component.
@@ -590,11 +583,6 @@ function useBoundApiClient<TOrpc>(orpc: MaybeRefOrGetter<TOrpc> | undefined) {
 	}
 }
 
-type ApplyEvent<TStreamEvent, TData> = (
-	event: TStreamEvent,
-	previous: TData | undefined
-) => TData | undefined
-
 type LiveQueryOptions<
 	TInput,
 	TRouteData,
@@ -602,45 +590,13 @@ type LiveQueryOptions<
 	TData,
 	TOrpc,
 	TSubscriptionInput
-> = {
+> = LiveQueryCacheOptions<TInput, TRouteData, TStreamEvent, TData> & {
 	immediate?: MaybeRefOrGetter<boolean>
 	orpc?: MaybeRefOrGetter<TOrpc>
 	/** Input for the stream when it differs from the query's. */
 	subscriptionInput?: MaybeRefOrGetter<TSubscriptionInput>
-	/**
-	 * Convert the route output once at fetch time into a differently typed
-	 * cache; `applyEvent` then reduces stream events into that cache.
-	 */
-	select?: (data: TRouteData) => TData
-	/**
-	 * The raw route output of a seed before `select` drops fields. `input` is
-	 * what the seed was fetched for, so a seed that resolves after the input
-	 * moved on can be told apart.
-	 */
-	onSeed?: (data: TRouteData, input: TInput) => void
-	/**
-	 * Fold a stream event into the cached data. Required when the stream sends
-	 * something other than the cached type (an `fnLive` patch route, or a
-	 * `select`ed cache). Return `undefined` to skip the write.
-	 */
-	applyEvent?: ApplyEvent<TStreamEvent, NoInfer<TData>>
 	onEvent?: (event: TStreamEvent, meta?: { connectionId: number }) => void
 	onError?: (error: Error) => void
-	/**
-	 * Reconcile a fetched seed with what the stream already wrote. The HTTP
-	 * request can resolve last, so a plain overwrite would drop events that
-	 * arrived while it was in flight. Default: take the fetched value.
-	 */
-	mergeSeed?: (
-		fetched: NoInfer<TData>,
-		cached: NoInfer<TData> | undefined
-	) => NoInfer<TData>
-	/**
-	 * Show the previous key's data while a new key loads (default: true). Pass
-	 * false when the key says which entity is shown, not just how it is
-	 * filtered: another conversation's timeline must not stand in for this one.
-	 */
-	keepPreviousData?: boolean
 	/** Pause the stream while the page is hidden (default: true). */
 	respectVisibility?: boolean
 }
@@ -653,9 +609,6 @@ type LiveQueryReturn<TData, TError> = ReturnType<
  * The client half of `fnLive`: the HTTP query seeds the cache, and the live
  * route's stream writes each snapshot into the same cache entry. Marked
  * `meta.live`, so invalidation streams leave it alone.
- *
- * One signature, not overloads: TypeScript fixes an untyped callback's
- * parameters at the first overload it tries, which made valid calls fail.
  */
 export function useLiveQuery<
 	TInput,
@@ -676,27 +629,18 @@ export function useLiveQuery<
 		TStreamEvent,
 		TOrpc
 	>,
-	...options: [TStreamEvent] extends [TData]
-		? [
-				options?: LiveQueryOptions<
-					TInput,
-					TRouteData,
-					TStreamEvent,
-					TData,
-					TOrpc,
-					TSubscriptionInput
-				>
-			]
-		: [
-				options: LiveQueryOptions<
-					TInput,
-					TRouteData,
-					TStreamEvent,
-					TData,
-					TOrpc,
-					TSubscriptionInput
-				> & { applyEvent: ApplyEvent<TStreamEvent, NoInfer<TData>> }
-			]
+	...options: LiveQueryOptionsArg<
+		TStreamEvent,
+		TData,
+		LiveQueryOptions<
+			TInput,
+			TRouteData,
+			TStreamEvent,
+			TData,
+			TOrpc,
+			TSubscriptionInput
+		>
+	>
 ): LiveQueryReturn<TData, TError>
 export function useLiveQuery<
 	TInput,
@@ -725,20 +669,10 @@ export function useLiveQuery<
 	const queryClient = useQueryClient()
 	const getO = useUtilsGetter(options.orpc)
 	const visible = useDocumentVisible()
-	// Without `applyEvent` the stream event is the cache type (the first overload).
-	const applyEvent =
-		options.applyEvent ?? ((event: TStreamEvent) => event as unknown as TData)
-	// Evaluate queryOptionsFn once per reactive change, shared by scope and query.
+	// Evaluate queryOptionsFn once per reactive change, shared by the writer and the query.
 	const resolvedQuery = computed(() => {
 		const inputValue = toValue(input)
-		// oRPC query options are plain objects at runtime; vue-query's type
-		// wraps fields in MaybeRefDeep, so `queryFn` is read through one shape.
-		const raw = queryOptionsFn(inputValue, getO()) as unknown as {
-			queryKey: QueryKey
-			queryFn?: (context: unknown) => Promise<TRouteData>
-			enabled?: unknown
-			meta?: Record<string, unknown>
-		} & Record<string, unknown>
+		const raw = rawQueryOptions<TRouteData>(queryOptionsFn(inputValue, getO()))
 		return { inputValue, raw }
 	})
 	const subInput = computed(
@@ -751,52 +685,46 @@ export function useLiveQuery<
 	// `subscriptionInput` changing, the existing stream stays valid for the new
 	// query key; when `subscriptionInput` changes, stale frames drop immediately.
 	const subHash = computed(() => serializeInputKey(subInput.value, hashKey))
-	const scope = createStreamScope()
+	const writer = createLiveEventWriter<TStreamEvent, TData>(
+		queryClient,
+		hashKey,
+		() => ({
+			queryKey: resolvedQuery.value.raw.queryKey,
+			subscriptionKey: subHash.value,
+			applyEvent: options.applyEvent,
+			onEvent: options.onEvent
+		})
+	)
 
-	const subscription = useOrpcSubscription(subInput, subscribeFn, {
-		immediate: options.immediate,
-		respectVisibility: options.respectVisibility,
-		onError: options.onError,
-		maxEvents: 1,
-		orpc: getO,
-		onConnect: (connectionId) => scope.open(connectionId, subHash.value),
-		onEvent: (event, meta) => {
-			// The consumer callback must not see an event for a scope no longer shown.
-			if (!meta || !scope.owns(meta.connectionId, subHash.value)) return
-			const key = resolvedQuery.value.raw.queryKey
-			const next = applyEvent(event, queryClient.getQueryData<TData>(key))
-			if (next !== undefined) queryClient.setQueryData(key, next)
-			options.onEvent?.(event, meta)
+	const subscription = useOrpcSubscription(
+		subInput,
+		(o) => writer.track(subscribeFn(o)),
+		{
+			immediate: options.immediate,
+			respectVisibility: options.respectVisibility,
+			onError: options.onError,
+			maxEvents: 1,
+			orpc: getO,
+			onConnect: writer.connect,
+			onEvent: (event, meta) => {
+				if (meta) writer.event(event, meta.connectionId)
+			}
 		}
-	})
+	)
 
 	const query = useVueQuery<TData, TError>(
 		computed(() => {
 			const { inputValue, raw } = resolvedQuery.value
-			const wrapsSeed = options.select || options.mergeSeed || options.onSeed
-			const queryFn =
-				raw.queryFn && wrapsSeed
-					? seedQueryFn(raw.queryFn, {
-							input: inputValue,
-							readCache: () => queryClient.getQueryData<TData>(raw.queryKey),
-							select: options.select,
-							onSeed: options.onSeed,
-							mergeSeed: options.mergeSeed
-						})
-					: raw.queryFn
 			const gate =
 				(options.respectVisibility === false || visible.value) &&
 				(options.immediate === undefined || Boolean(toValue(options.immediate)))
-			return {
-				...raw,
-				...(queryFn ? { queryFn } : {}),
+			return liveQueryOptions(raw, {
+				input: inputValue,
+				options,
 				enabled: gateQueryEnabled(gate, raw.enabled),
-				...(options.keepPreviousData === false
-					? {}
-					: { placeholderData: keepPreviousData }),
-				staleTime: Number.POSITIVE_INFINITY,
-				meta: { ...raw.meta, live: true }
-			} as unknown as UseQueryOptions<TData, TError>
+				queryClient,
+				placeholderData: keepPreviousData
+			}) as unknown as UseQueryOptions<TData, TError>
 		})
 	)
 
@@ -863,19 +791,17 @@ export function useInvalidationStream<
 			'immediate' | 'respectVisibility' | 'orpc'
 		>
 ): UseSubscriptionReturn<TEvent> {
-	const coordinator = createInvalidationCoordinator(useQueryClient(), options)
-	if (getCurrentScope()) onScopeDispose(coordinator.dispose)
+	const { dispose, ...callbacks } = createInvalidationCoordinator(
+		useQueryClient(),
+		options
+	)
+	if (getCurrentScope()) onScopeDispose(dispose)
 	return useOrpcSubscription<TInput, TEvent, TOrpc>(input, subscribe, {
 		immediate: options.immediate,
 		respectVisibility: options.respectVisibility,
 		orpc: options.orpc,
 		maxEvents: 1,
-		onEvent: coordinator.event,
-		onConnect: coordinator.connect,
-		onError: coordinator.lost,
-		onClose: (info) => {
-			if (!info?.intentional) coordinator.lost()
-		}
+		...callbacks
 	})
 }
 

@@ -1,15 +1,11 @@
 import type { AnyProcedureContract } from '@orpc/contract'
+import type { AnyProcedure, AnyRouter } from '@orpc/server'
+import { openapiRoute } from './compatibility.js'
 import {
-	type AnyProcedure,
-	type AnyRouter,
-	walkProcedureContractsSync
-} from '@orpc/server'
-import {
-	openapiRoute,
-	procedureDefinition,
-	soleSchema
-} from './compatibility.js'
-import { rawInputSchema, type ToolSchema } from './json-schema.js'
+	procedureInputSchema,
+	rawInputSchema,
+	type ToolSchema
+} from './json-schema.js'
 import {
 	allOf,
 	anyOf,
@@ -20,6 +16,7 @@ import {
 	readFnMeta,
 	toToolName
 } from './meta.js'
+import { walkResolvedProcedures } from './router.js'
 
 export { allOf, anyOf, hasTag, hasTags, not, toToolName }
 export { rawInputSchema as toolInputSchema }
@@ -40,6 +37,29 @@ export type McpTool = {
 	}
 }
 
+/** Which procedures become tools, and their names and hints. */
+type ListToolsOptions = {
+	filter?: ProcedureFilter
+	/** Sets `readOnlyHint`. Default: GET routes. */
+	readOnly?: ProcedureFilter
+	name?: (
+		procedure: AnyProcedureContract | AnyProcedure,
+		path: readonly string[]
+	) => string
+	/**
+	 * A streaming procedure the filter accepts: `'skip'` leaves it out
+	 * (default), so one filter such as `hasTag('external')` can describe
+	 * a REST surface with streams; `'throw'` fails instead.
+	 */
+	streams?: 'skip' | 'throw'
+	/**
+	 * Keep a string's `pattern` in input schemas when a standard `format`
+	 * (`uuid`, `email`, `date-time`, …) already describes it. Default:
+	 * false, which keeps tool lists short; validation is unchanged.
+	 */
+	keepFormatPatterns?: boolean
+}
+
 const isGet: ProcedureFilter = (procedure) =>
 	openapiRoute(procedure).method === 'GET'
 
@@ -53,71 +73,51 @@ const isGet: ProcedureFilter = (procedure) =>
  */
 export function listTools(
 	router: AnyRouter,
-	options: {
-		filter?: ProcedureFilter
-		readOnly?: ProcedureFilter
-		name?: (
-			procedure: AnyProcedureContract | AnyProcedure,
-			path: readonly string[]
-		) => string
-		/**
-		 * A streaming procedure the filter accepts: `'skip'` leaves it out
-		 * (default), so one filter such as `hasTag('external')` can describe
-		 * a REST surface with streams; `'throw'` fails instead.
-		 */
-		streams?: 'skip' | 'throw'
-		/**
-		 * Keep a string's `pattern` in input schemas when a standard `format`
-		 * (`uuid`, `email`, `date-time`, …) already describes it. Default:
-		 * false, which keeps tool lists short; validation is unchanged.
-		 */
-		keepFormatPatterns?: boolean
-	} = {}
+	options: ListToolsOptions = {}
 ): McpTool[] {
 	const { filter, readOnly = isGet, streams = 'skip' } = options
 	if (streams !== 'skip' && streams !== 'throw')
 		throw new TypeError("orpc-fn: streams must be 'skip' or 'throw'")
 	const tools: McpTool[] = []
 	const names = new Map<string, AnyProcedure>()
-	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		if (filter && !filter(contract, path)) return
-		const procedure = contract as AnyProcedure
-		const meta = readFnMeta(procedure)
-		if (meta.stream) {
-			if (streams === 'skip') return
-			throw new TypeError(
-				`orpc-fn: streaming procedure ${meta.name ?? path.join('.')} cannot be an MCP tool`
-			)
-		}
-		const name =
-			options.name?.(contract, path) ?? toToolName(meta.name ?? path.join('.'))
-		const previous = names.get(name)
-		if (previous === procedure) return
-		if (previous)
-			throw new TypeError(
-				`orpc-fn: MCP tool name collision: ${name}; provide a name override`
-			)
-		names.set(name, procedure)
-		const inputSchema = soleSchema(
-			procedureDefinition(procedure).inputSchemas,
-			`MCP tool ${name}`
-		)
-		const description = meta.description || undefined
-		tools.push({
-			name,
-			procedure,
-			config: {
-				...(description === undefined ? {} : { description }),
-				...(inputSchema
-					? { inputSchema: rawInputSchema(inputSchema, options) }
-					: {}),
-				annotations: { readOnlyHint: readOnly(contract, path) }
+	walkResolvedProcedures(
+		router,
+		(procedure, path) => {
+			if (filter && !filter(procedure, path)) return
+			const meta = readFnMeta(procedure)
+			if (meta.stream) {
+				if (streams === 'skip') return
+				throw new TypeError(
+					`orpc-fn: streaming procedure ${meta.name ?? path.join('.')} cannot be an MCP tool`
+				)
 			}
-		})
-	})
-	if (unresolved.length)
-		throw new TypeError(
-			'orpc-fn: resolve lazy routers with unlazyRouter before listing MCP tools'
-		)
+			const name =
+				options.name?.(procedure, path) ??
+				toToolName(meta.name ?? path.join('.'))
+			const previous = names.get(name)
+			if (previous === procedure) return
+			if (previous)
+				throw new TypeError(
+					`orpc-fn: MCP tool name collision: ${name}; provide a name override`
+				)
+			names.set(name, procedure)
+			const inputSchema = procedureInputSchema(
+				procedure,
+				`MCP tool ${name}`,
+				options
+			)
+			const description = meta.description || undefined
+			tools.push({
+				name,
+				procedure,
+				config: {
+					...(description === undefined ? {} : { description }),
+					...(inputSchema ? { inputSchema } : {}),
+					annotations: { readOnlyHint: readOnly(procedure, path) }
+				}
+			})
+		},
+		'orpc-fn: resolve lazy routers with unlazyRouter before listing MCP tools'
+	)
 	return tools
 }

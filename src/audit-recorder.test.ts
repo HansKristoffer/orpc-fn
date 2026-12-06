@@ -12,7 +12,7 @@ import {
 
 const base = os.$context<{ userId?: string }>()
 
-describe('handler audit recorder and transactional flush (Slice 3)', () => {
+describe('handler audit recorder and transactional flush', () => {
 	test('enriches audited events and warns on unaudited recorder mutations while allowing audit.emit', async () => {
 		const events: AuditEvent<{ ticket?: string; note?: string }>[] = []
 		const warnings: string[] = []

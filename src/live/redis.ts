@@ -87,8 +87,11 @@ export type SubscriberConnection = {
 	 * subscriptions. Omit when the client re-subscribes itself (ioredis).
 	 */
 	resubscribe?(channel: string): Promise<unknown>
-	/** Stop delivering and release the connection (if the driver created it). */
-	close(): void | Promise<void>
+	/**
+	 * Stop delivering and release the connection if the driver created it;
+	 * otherwise release `channels`, the ones this transport still holds on it.
+	 */
+	close(channels: readonly string[]): void | Promise<void>
 	/** The driver reports the connection open; omitted means open until lost. */
 	connected?(): boolean
 }
@@ -156,7 +159,8 @@ export function createRedisTransport(driver: {
 				current = null
 				open = null
 			}
-			closing = connection.then((open) => open.close()).catch(() => {})
+			const held = [...channels.keys()]
+			closing = connection.then((open) => open.close(held)).catch(() => {})
 			if (!error) return closing
 			const lost = [...channels.values()].flatMap((state) => [...state.entries])
 			channels.clear()
@@ -242,15 +246,8 @@ export function createRedisTransport(driver: {
 		async publish(messages, backlog) {
 			const [first] = messages
 			if (!first) return
-			if (messages.length === 1) {
-				if (!backlog) {
-					await driver.send('PUBLISH', [first.channel, first.payload])
-					return
-				}
-				await publishScript(
-					[first.channel, backlogKey(first.channel)],
-					[String(backlog.size), String(backlog.ttlSeconds), '1', first.payload]
-				)
+			if (messages.length === 1 && !backlog) {
+				await driver.send('PUBLISH', [first.channel, first.payload])
 				return
 			}
 			const keys: string[] = []
@@ -278,10 +275,9 @@ export function createRedisTransport(driver: {
 				'-1'
 			])
 			if (!Array.isArray(items)) return []
-			for (let i = 0; i < items.length; i++) {
-				if (typeof items[i] !== 'string') return items.map(String)
-			}
-			return items as string[]
+			return items.every((item) => typeof item === 'string')
+				? items
+				: items.map(String)
 		},
 		async subscribe(channel, listener, onLost, options) {
 			const entry: Entry = {

@@ -1,7 +1,7 @@
 import { type AnyProcedure, call } from '@orpc/server'
 import { readStoredFnMeta } from './compatibility.js'
 import type { StoredFnMeta } from './meta.js'
-import { createTracing, type Tracing } from './otel.js'
+import { NOOP_TRACING, type Tracing } from './otel.js'
 import type {
 	ProcedureContext,
 	ProcedureInput,
@@ -26,8 +26,6 @@ export type BoundCall<TContext> = <T extends AnyProcedure>(
 		: [input: ProcedureInput<T>]
 ) => Promise<ProcedureOutput<T>>
 
-const noTracing = createTracing(undefined)
-
 /**
  * Creates a bound call: nested calls keep the caller's context and abort
  * signal and run inside a `call: <name>` child span, so the trace shows the
@@ -39,7 +37,7 @@ const noTracing = createTracing(undefined)
 export function createBoundCall<TContext>(
 	context: TContext,
 	signal?: AbortSignal,
-	tracing: Tracing = noTracing
+	tracing: Tracing = NOOP_TRACING
 ): BoundCall<TContext> {
 	let options: { context: TContext; signal?: AbortSignal } | undefined
 	if (!tracing.enabled) {

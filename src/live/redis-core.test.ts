@@ -174,6 +174,59 @@ describe('ioredis with a given subscriber', () => {
 		expect(received).toEqual(['once'])
 		expect(subscriber.listenerCount('message')).toBe(1)
 	})
+
+	test('close releases only the channels the transport still holds', async () => {
+		const unsubscribed: string[][] = []
+		const subscriber = Object.assign(new EventEmitter(), {
+			subscribe: async () => 1,
+			unsubscribe: async (...channels: string[]) => {
+				unsubscribed.push(channels)
+				return 1
+			},
+			disconnect: () => {
+				throw new Error('a given subscriber stays open')
+			}
+		}) as unknown as IORedisLike & EventEmitter
+		const transport = ioredisTransport(
+			{ call: async () => null } as unknown as IORedisLike,
+			{ subscriber }
+		)
+		await transport.subscribe('a', () => {})
+		const stopB = await transport.subscribe('b', () => {})
+		await stopB()
+		await transport.close()
+		expect(unsubscribed).toEqual([['b'], ['a']])
+		expect(subscriber.listenerCount('message')).toBe(0)
+	})
+})
+
+test('bunRedisTransport close removes only its listeners from a given subscriber', async () => {
+	const { bunRedisTransport } = await import('./redis-bun.js')
+	const unsubscribed: unknown[][] = []
+	const subscriber = {
+		send: async () => null,
+		subscribe: async () => 1,
+		unsubscribe: async (...args: unknown[]) => {
+			unsubscribed.push(args)
+			return 0
+		},
+		duplicate: async () => subscriber,
+		close: () => {
+			throw new Error('a given subscriber stays open')
+		},
+		onconnect: null,
+		onclose: null
+	}
+	const transport = bunRedisTransport(
+		{ send: async () => null },
+		{ subscriber }
+	)
+	await transport.subscribe('a', () => {})
+	const stopB = await transport.subscribe('b', () => {})
+	await stopB()
+	await transport.close()
+	expect(unsubscribed.map(([channel]) => channel)).toEqual(['b', 'a'])
+	expect(typeof unsubscribed[1]?.[1]).toBe('function')
 })
 
 test('successful Redis restoration reports a possible event gap', async () => {

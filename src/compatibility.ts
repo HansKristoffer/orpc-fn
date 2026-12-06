@@ -1,14 +1,9 @@
 import {
 	type AnySchema,
 	defineMeta as defineOrpcMeta,
-	type ErrorMap,
 	type Meta
 } from '@orpc/contract'
-import {
-	type AnyProcedure,
-	DecoratedProcedure,
-	type Procedure
-} from '@orpc/server'
+import { type AnyProcedure, DecoratedProcedure } from '@orpc/server'
 import * as orpcServer from '@orpc/server'
 
 /**
@@ -91,7 +86,7 @@ const OPENAPI_META_KEY = '~openapi'
  * and on the route concatenate, every other field replaces. Built with oRPC's
  * native `defineMeta`.
  */
-export const [openapiMetaPlugin, readNativeOpenAPIMeta] = defineOrpcMeta(
+export const [openapiMetaPlugin] = defineOrpcMeta(
 	OPENAPI_META_KEY,
 	(route: OpenAPIRoute, existing) => {
 		const tags =
@@ -102,21 +97,14 @@ export const [openapiMetaPlugin, readNativeOpenAPIMeta] = defineOrpcMeta(
 	}
 )
 
-function hasOrpcMeta(
-	procedure: object
-): procedure is { '~orpc': { meta: Meta } } {
-	return (
-		'~orpc' in procedure &&
-		typeof procedure['~orpc'] === 'object' &&
-		procedure['~orpc'] !== null &&
-		'meta' in procedure['~orpc']
-	)
+/** What oRPC's `defineMeta` readers return, without throwing for non-procedures. */
+function metaEntry(procedure: object, key: string): unknown {
+	return (procedure as { '~orpc'?: { meta?: Meta } })['~orpc']?.meta?.[key]
 }
 
 export function openapiRoute(procedure: object): OpenAPIRoute {
 	return (
-		(hasOrpcMeta(procedure) ? readNativeOpenAPIMeta(procedure) : undefined) ??
-		{}
+		(metaEntry(procedure, OPENAPI_META_KEY) as OpenAPIRoute | undefined) ?? {}
 	)
 }
 
@@ -128,13 +116,13 @@ export function openapiRoute(procedure: object): OpenAPIRoute {
  */
 export const FN_META_KEY = 'orpc-fn'
 
-export const [fnMetaPlugin, readNativeFnMeta] = defineOrpcMeta(
+export const [fnMetaPlugin] = defineOrpcMeta(
 	FN_META_KEY,
 	(incoming: unknown) => incoming
 )
 
 export function readStoredFnMeta(procedure: object): unknown {
-	return hasOrpcMeta(procedure) ? readNativeFnMeta(procedure) : undefined
+	return metaEntry(procedure, FN_META_KEY)
 }
 
 /**
@@ -167,18 +155,5 @@ export function withStoredFnMeta<T extends AnyProcedure>(
  * routes support the methods `fn()`'s return type exposes.
  */
 export function decorateProcedure(procedure: AnyProcedure): AnyProcedure {
-	return procedure instanceof DecoratedProcedure
-		? procedure
-		: new DecoratedProcedure(procedure['~orpc'])
+	return new DecoratedProcedure(procedure['~orpc'])
 }
-
-export type NativeErrors<T> =
-	T extends Procedure<
-		infer _I,
-		infer _C,
-		infer _In,
-		infer _Out,
-		infer E extends ErrorMap
-	>
-		? E
-		: ErrorMap
