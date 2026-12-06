@@ -6,7 +6,7 @@ import type {
 } from '@orpc/contract'
 import { type AnyProcedure, ORPCError } from '@orpc/server'
 import type { ZodType, z } from 'zod/v4'
-import { type AuditInvocationHandle, isRecord } from '../audit/runtime.js'
+import type { AuditInvocationHandle } from '../audit/runtime.js'
 import { isPromiseLike } from '../stream.js'
 import type {
 	BrandedProcedure,
@@ -19,15 +19,21 @@ import type {
 	MaybePromise
 } from '../types.js'
 import { snapshotKey } from './codec.js'
-import { createZodParser, LIVE_GAP, positiveInteger } from './lifecycle.js'
-import type {
-	AuthFn,
-	Channel,
-	ChannelDefinition,
-	ChannelOptions,
-	ChannelQueueOptions,
-	ObjectSchema,
-	PublishBacklogConfig
+import {
+	createZodParser,
+	LIVE_GAP,
+	nonNegative,
+	positiveInteger
+} from './lifecycle.js'
+import {
+	type AuthFn,
+	type Channel,
+	type ChannelDefinition,
+	type ChannelOptions,
+	type ChannelQueueOptions,
+	type ObjectSchema,
+	type PublishBacklogConfig,
+	streamSubscription
 } from './pub-sub.js'
 
 /** Marks a coalesce window that ended before the next event arrived. */
@@ -124,9 +130,8 @@ export type FnLiveConfig<
 		/** Maximum events collected in one coalescing batch (default 1000). */
 		maxBatchSize?: number
 		/**
-		 * When a slow subscriber's queue overflows (drop-oldest), this marker is
-		 * enqueued INSTEAD of the dropped event so the client resyncs. Return
-		 * `null` to skip.
+		 * @deprecated Ignored: after a queue overflow or a lost connection,
+		 * fnLive always reloads the snapshot and sends it, so no marker is needed.
 		 */
 		overflowMarker?: (input: TInput) => z.output<TEventSchema> | null
 		summary?: string
@@ -304,6 +309,9 @@ export interface FnLive<TDef extends FnDefinition> {
 	>
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value)
+
 /** An `ORPCError` passes through; anything else becomes INTERNAL_SERVER_ERROR. */
 function toSnapshotError(
 	err: unknown,
@@ -354,11 +362,7 @@ export async function* streamLiveSnapshots<
 		opts.maxBatchSize ?? 1000,
 		'maxBatchSize'
 	)
-	if (
-		coalesceMs !== undefined &&
-		(!Number.isFinite(coalesceMs) || coalesceMs < 0)
-	)
-		throw new RangeError('orpc-fn: coalesceMs must be finite and nonnegative')
+	if (coalesceMs !== undefined) nonNegative(coalesceMs, 'coalesceMs')
 
 	let pending: Promise<IteratorResult<TEvent>> | null = null
 	const readNext = () => {
@@ -513,11 +517,8 @@ export function createFnLive(runtime: {
 			throw new TypeError(
 				'orpc-fn: live transformers require a stateSchema for parsed state'
 			)
-		if (
-			live.coalesceMs !== undefined &&
-			(!Number.isFinite(live.coalesceMs) || live.coalesceMs < 0)
-		)
-			throw new RangeError('orpc-fn: coalesceMs must be finite and nonnegative')
+		if (live.coalesceMs !== undefined)
+			nonNegative(live.coalesceMs, 'coalesceMs')
 		if (live.maxBatchSize !== undefined)
 			positiveInteger(live.maxBatchSize, 'maxBatchSize')
 		const liveName = live.name ?? `${name}.live`
@@ -570,8 +571,6 @@ export function createFnLive(runtime: {
 				})
 			}
 		}
-		// Generated streams inherit access policies and metadata; tool adapters reject streams.
-
 		const rerunGuards = live.rerunGuards ?? true
 		if (typeof rerunGuards !== 'boolean')
 			throw new TypeError('orpc-fn: live.rerunGuards must be a boolean')
@@ -580,24 +579,20 @@ export function createFnLive(runtime: {
 		const guardOptions = Object.fromEntries(
 			Object.entries(routeConfig).filter(([option]) => isGuard(option))
 		)
-		const resolveSubscribeAudit = () => {
-			if (live.audit !== undefined) return live.audit
-			const inherited = routeConfig.audit
-			if (inherited === undefined || typeof inherited === 'boolean')
-				return inherited
-			if (isRecord(inherited)) {
-				if (inherited.enabled === false) return inherited
-				return {
-					...inherited,
-					action:
-						typeof inherited.action === 'string' && inherited.action
-							? `${inherited.action}.live`
-							: liveName
-				}
-			}
-			return inherited
-		}
-		const subscribeAudit = resolveSubscribeAudit()
+		// The subscribe route audits as `<action>.live` unless it sets its own.
+		const inherited = routeConfig.audit
+		const subscribeAudit =
+			live.audit !== undefined
+				? live.audit
+				: !isRecord(inherited) || inherited.enabled === false
+					? inherited
+					: {
+							...inherited,
+							action:
+								typeof inherited.action === 'string' && inherited.action
+									? `${inherited.action}.live`
+									: liveName
+						}
 		const subscribe = fn({
 			...guardOptions,
 			guardResolvers: routeConfig.guardResolvers,
@@ -612,21 +607,18 @@ export function createFnLive(runtime: {
 			input,
 			summary: liveSummary,
 			description: liveDescription,
-			handler: async function* (params: RuntimeParams) {
+			handler: (params: RuntimeParams) => {
 				const auditHandle = auditOf?.(params.context)
 				// Authorize and subscribe before the snapshot: a refused subscriber
 				// gets nothing, and events published while it loads are queued.
-				const subscription = await channel.open({
-					input: params.input,
-					context: params.context,
-					signal: params.signal,
-					recoverGaps: true
-				})
-				try {
-					if (subscription.isClosed()) {
-						auditHandle?.suppressStreamOpen()
-						return
-					}
+				const open = () =>
+					channel.open({
+						input: params.input,
+						context: params.context,
+						signal: params.signal,
+						recoverGaps: true
+					})
+				return streamSubscription(auditHandle, open, async (subscription) => {
 					let initial: unknown
 					try {
 						initial = await runSnapshot(params)
@@ -634,15 +626,6 @@ export function createFnLive(runtime: {
 						// `fn.completed` logs it, at the level `isExpectedError` picks.
 						throw toSnapshotError(err, liveName)
 					}
-					if (subscription.isClosed()) {
-						auditHandle?.suppressStreamOpen()
-						return
-					}
-					if (auditHandle) {
-						await auditHandle.markStreamOpened()
-						if (subscription.isClosed()) return
-					}
-
 					const rerunParams = auditHandle
 						? { ...params, audit: auditHandle.detachedRecorder }
 						: params
@@ -675,91 +658,82 @@ export function createFnLive(runtime: {
 							if (!ok) throw new ORPCError('FORBIDDEN')
 						}
 					}
-					const apply = async (event: unknown, previous: unknown) => {
-						if (needsAuthorize) await authorize()
-						if (event === LIVE_GAP) return rerun()
-						if (live.shouldUpdate) {
-							const rawShould = live.shouldUpdate({
-								...params,
-								event,
-								previous
-							})
-							const should = isPromiseLike(rawShould)
-								? await rawShould
-								: rawShould
-							if (!should) return undefined
-						}
-						if (!live.transformerFn) return rerun()
-						const rawNext = live.transformerFn({
-							...params,
-							event,
-							previous,
-							rerun
-						})
-						const next = isPromiseLike(rawNext) ? await rawNext : rawNext
-						if (next === undefined) return undefined
-						if (isFnLivePatch(next)) {
-							if (!live.emitSchema)
-								throw new TypeError('orpc-fn: live patches require emitSchema')
-							const validState = validate(
-								live.stateSchema as AnySchema,
-								next.state
-							)
-							const validEmit = validate(live.emitSchema, next.emit)
-							return fnLivePatch(
-								isPromiseLike(validState) ? await validState : validState,
-								isPromiseLike(validEmit) ? await validEmit : validEmit
-							)
-						}
-						const validNext = validate(live.stateSchema as AnySchema, next)
-						return isPromiseLike(validNext) ? await validNext : validNext
-					}
-					// What the client last received, to skip a rerun that changed nothing.
-					let sent: string | undefined
-					const applyBatch = live.transformerFn
-						? undefined
-						: async (events: readonly unknown[], previous: unknown) => {
-								if (needsAuthorize) await authorize()
-								let invalidated = false
-								for (let i = 0; i < events.length; i++) {
-									const event = events[i]
-									if (event === LIVE_GAP || !live.shouldUpdate) {
-										invalidated = true
-										break
-									}
-									const rawShould = live.shouldUpdate({
-										...params,
-										event,
-										previous
-									})
-									if (isPromiseLike(rawShould) ? await rawShould : rawShould) {
-										invalidated = true
-										break
-									}
-								}
-								if (!invalidated) return undefined
-								const next = await rerun()
-								if (live.skipUnchanged === false) return next
-								sent ??= snapshotKey(previous)
-								const key = snapshotKey(next)
-								if (key !== undefined && key === sent) return undefined
-								sent = key
-								return next
-							}
-
-					yield* streamLiveSnapshots({
+					const streamOptions = {
 						source: subscription.events,
 						initial,
 						coalesceMs: live.coalesceMs,
 						...(live.maxBatchSize !== undefined
 							? { maxBatchSize: live.maxBatchSize }
-							: {}),
-						apply,
-						...(applyBatch ? { applyBatch } : {})
+							: {})
+					}
+
+					const { transformerFn } = live
+					if (!transformerFn) {
+						// What the client last received, to skip a rerun that changed nothing.
+						let sent: string | undefined
+						const applyBatch = async (
+							events: readonly unknown[],
+							previous: unknown
+						) => {
+							if (needsAuthorize) await authorize()
+							let invalidated = false
+							for (let i = 0; i < events.length; i++) {
+								const event = events[i]
+								if (event === LIVE_GAP || !live.shouldUpdate) {
+									invalidated = true
+									break
+								}
+								const should = live.shouldUpdate({ ...params, event, previous })
+								if (isPromiseLike(should) ? await should : should) {
+									invalidated = true
+									break
+								}
+							}
+							if (!invalidated) return undefined
+							const next = await rerun()
+							if (live.skipUnchanged === false) return next
+							sent ??= snapshotKey(previous)
+							const key = snapshotKey(next)
+							if (key !== undefined && key === sent) return undefined
+							sent = key
+							return next
+						}
+						return streamLiveSnapshots({
+							...streamOptions,
+							applyBatch,
+							apply: (event, previous) => applyBatch([event], previous)
+						})
+					}
+
+					const stateSchema = live.stateSchema as AnySchema
+					return streamLiveSnapshots({
+						...streamOptions,
+						apply: async (event, previous) => {
+							if (needsAuthorize) await authorize()
+							if (event === LIVE_GAP) return rerun()
+							if (live.shouldUpdate) {
+								const should = live.shouldUpdate({ ...params, event, previous })
+								if (!(isPromiseLike(should) ? await should : should))
+									return undefined
+							}
+							const raw = transformerFn({ ...params, event, previous, rerun })
+							const next = isPromiseLike(raw) ? await raw : raw
+							if (next === undefined) return undefined
+							if (!isFnLivePatch(next)) {
+								const state = validate(stateSchema, next)
+								return isPromiseLike(state) ? await state : state
+							}
+							if (!live.emitSchema)
+								throw new TypeError('orpc-fn: live patches require emitSchema')
+							const state = validate(stateSchema, next.state)
+							const emit = validate(live.emitSchema, next.emit)
+							return fnLivePatch(
+								isPromiseLike(state) ? await state : state,
+								isPromiseLike(emit) ? await emit : emit
+							)
+						}
 					})
-				} finally {
-					subscription.close()
-				}
+				})
 			}
 		})
 
