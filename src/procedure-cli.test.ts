@@ -126,6 +126,18 @@ describe('procedureCommands', () => {
 		expect(stderr).toBe('dealRoom.openDeals needs --as\n')
 	})
 
+	test('contract-only entries of a mixed router are not commands', async () => {
+		const { oc } = await import('@orpc/contract')
+		// Typed callers cannot mix contracts in; JavaScript callers can.
+		const mixed = {
+			ping: fn({ name: 'ping', handler: () => 'pong' }),
+			contractOnly: oc.input(z.object({}))
+		} as unknown as typeof router
+		expect(
+			Object.keys(procedureCommands(mixed, { filter: () => true }))
+		).toEqual(['ping'])
+	})
+
 	test('a streaming procedure cannot be a command', () => {
 		const streams = createRouter({
 			watch: fn({

@@ -5,6 +5,7 @@ import {
 	walkProcedureContractsSync
 } from '@orpc/server'
 import {
+	isProcedure,
 	openapiRoute,
 	procedureDefinition,
 	soleSchema
@@ -80,8 +81,8 @@ export function listTools(
 	const tools: McpTool[] = []
 	const names = new Map<string, AnyProcedure>()
 	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		if (filter && !filter(contract, path)) return
-		const procedure = contract as AnyProcedure
+		if (!isProcedure(contract) || (filter && !filter(contract, path))) return
+		const procedure = contract
 		const meta = readFnMeta(procedure)
 		if (meta.stream) {
 			if (streams === 'skip') return

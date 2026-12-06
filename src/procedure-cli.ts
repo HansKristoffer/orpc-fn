@@ -13,7 +13,11 @@ import {
 } from 'hanzio/cli'
 import { z } from 'zod/v4'
 import { withAuditChannel } from './audit/bridge.js'
-import { procedureDefinition, soleSchema } from './compatibility.js'
+import {
+	isProcedure,
+	procedureDefinition,
+	soleSchema
+} from './compatibility.js'
 import { isExpectedClientError } from './expected-client-error.js'
 import { type FnMeta, readFnMeta } from './meta.js'
 import { formatExpectedError } from './tool-errors.js'
@@ -56,7 +60,8 @@ export function procedureCommands<C = unknown, R extends AnyRouter = AnyRouter>(
 	const filter = options.filter ?? optedIn
 	const commands: Record<string, Command<C> | CommandGroup<C>> = {}
 	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		const procedure = contract as AnyProcedure
+		if (!isProcedure(contract)) return
+		const procedure = contract
 		const meta = readFnMeta(procedure)
 		if (!filter(meta)) return
 		const segments = path.map(kebab)
