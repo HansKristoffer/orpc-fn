@@ -1,3 +1,6 @@
+import { type AnyProcedure, call } from '@orpc/server'
+import { withAuditChannel } from './audit/bridge.js'
+import type { AuditChannel } from './audit/types.js'
 import { isExpectedClientError } from './expected-client-error.js'
 import { formatIssue, issuesOf } from './issues.js'
 import { errorCodeOf, errorMessageOf } from './otel.js'
@@ -54,4 +57,23 @@ export function toolErrorText(
 	if (options.formatError) return options.formatError(error, { tool, expected })
 	if (!expected) return `${tool} failed unexpectedly. The error was reported.`
 	return formatExpectedError(error)
+}
+
+/** Calls `procedure` from a tool or CLI adapter, tagging the audit `channel`. */
+export function callProcedure(
+	procedure: AnyProcedure,
+	input: unknown,
+	context: unknown,
+	channel: AuditChannel,
+	signal?: AbortSignal
+): Promise<unknown> {
+	const callContext = withAuditChannel(procedure, context, channel) as Record<
+		never,
+		never
+	>
+	return call(
+		procedure,
+		input,
+		signal ? { context: callContext, signal } : { context: callContext }
+	)
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { call } from '@orpc/server'
+import { oc } from '@orpc/contract'
+import { type AnyRouter, call } from '@orpc/server'
 import { z } from 'zod'
 import { createRouter, fn } from '../tests/fixture.js'
 import {
@@ -134,6 +135,15 @@ describe('listExternalTools', () => {
 		expect(
 			tools.find((t) => t.name === 'thing-report')?.config.annotations
 		).toEqual({ readOnlyHint: false })
+	})
+
+	test('contract-only entries of a mixed router are not tools', () => {
+		// Typed callers cannot mix contracts in; JavaScript callers can.
+		const mixed = {
+			external,
+			contractOnly: oc.input(z.object({}))
+		} as unknown as AnyRouter
+		expect(listTools(mixed).map((t) => t.name)).toEqual(['thing-get'])
 	})
 
 	test('validated arguments are raw input: call() transforms them once', async () => {

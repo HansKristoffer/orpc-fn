@@ -6,6 +6,7 @@ import {
 	StandardJsonSchemaConverter
 } from '@orpc/json-schema'
 import { ZodToJsonSchemaConverter } from '@orpc/zod'
+import { procedureDefinition, soleSchema } from './compatibility.js'
 import type { SchemaIssue } from './issues.js'
 import { isPromiseLike } from './stream.js'
 
@@ -123,10 +124,11 @@ function toolJsonSchema(
 /**
  * Tool input that validates like the procedure but returns the RAW input for
  * the procedure's own input schema to parse. Transforms run in both passes
- * but never on their own output, which handing over the parsed value would do. Zod's JSON Schema export rejects types like
- * `z.date()`; oRPC's converter gives the same JSON Schema as the OpenAPI docs
- * (dates become string/date-time), and clients send those dates as strings,
- * so values are coerced back before validating.
+ * but never on their own output, which handing over the parsed value would
+ * do. Zod's JSON Schema export rejects types like `z.date()`; oRPC's
+ * converter gives the same JSON Schema as the OpenAPI docs (dates become
+ * string/date-time), and clients send those dates as strings, so values are
+ * coerced back before validating.
  */
 export function rawInputSchema<TIn>(
 	schema: AnySchema,
@@ -168,7 +170,36 @@ export function passThroughOutputSchema<TOut>(
 	}
 }
 
-/** Tool protocols permit unions/intersections only when every branch accepts an object. */
-export function isObjectJsonSchema(schema: JsonSchema): boolean {
-	return extractJsonObjectSchemaEntries(schema) !== undefined
+/** The tool input of `procedure`'s sole input schema, or undefined without one. */
+export function procedureInputSchema(
+	procedure: object,
+	what: string,
+	options: ToolSchemaOptions
+): ToolSchema | undefined {
+	const schema = soleSchema(procedureDefinition(procedure).inputSchemas, what)
+	return schema && rawInputSchema(schema, options)
+}
+
+const emptyObject = (): JsonSchema => ({ type: 'object', properties: {} })
+
+/** Tool input of a procedure without an input schema: an empty object. */
+export const EMPTY_OBJECT_SCHEMA: ToolSchema = {
+	'~standard': {
+		version: 1,
+		vendor: 'orpc-fn',
+		validate: () => ({ value: {} }),
+		jsonSchema: { input: emptyObject, output: emptyObject }
+	}
+}
+
+/**
+ * The JSON Schema a tool takes, or undefined when it is not an object: tool
+ * protocols permit unions and intersections only when every branch accepts
+ * an object.
+ */
+export function objectInputJsonSchema(
+	schema: ToolSchema
+): JsonSchema | undefined {
+	const json = schema['~standard'].jsonSchema.input()
+	return extractJsonObjectSchemaEntries(json) === undefined ? undefined : json
 }

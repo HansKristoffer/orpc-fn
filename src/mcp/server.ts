@@ -2,19 +2,20 @@ import type { CallToolResult, Server } from '@modelcontextprotocol/server'
 import type { AnyRouter } from '@orpc/server'
 import {
 	createToolHandlers,
-	formatMcpResult,
 	type McpCallOptions,
 	type PreparedMcpTools,
+	type PrepareMcpToolsOptions,
+	prepareMcpTools
+} from '../mcp.js'
+
+export {
+	formatMcpResult,
 	prepareMcpTools,
-	type RegisterMcpToolsOptions as CoreOptions
-} from './core.js'
+	type PreparedMcpTools
+} from '../mcp.js'
 
-export { formatMcpResult, prepareMcpTools, type PreparedMcpTools }
-
-export type RegisterMcpToolsOptions<R extends AnyRouter> = CoreOptions<
-	R,
-	CallToolResult
->
+export type RegisterMcpToolsOptions<R extends AnyRouter> =
+	PrepareMcpToolsOptions & RegisterPreparedMcpToolsOptions<R>
 
 /** Options for registering tools from {@link prepareMcpTools}. */
 export type RegisterPreparedMcpToolsOptions<R extends AnyRouter> =
@@ -29,9 +30,10 @@ export function registerMcpTools<R extends AnyRouter>(
 	router: R,
 	options: RegisterMcpToolsOptions<R>
 ): readonly string[] {
-	return install(
+	return registerPreparedMcpTools(
 		server,
-		createToolHandlers(prepareMcpTools(router, options), options)
+		prepareMcpTools(router, options),
+		options
 	)
 }
 
@@ -41,13 +43,7 @@ export function registerPreparedMcpTools<R extends AnyRouter>(
 	tools: PreparedMcpTools<R>,
 	options: RegisterPreparedMcpToolsOptions<R>
 ): readonly string[] {
-	return install(server, createToolHandlers(tools, options))
-}
-
-function install(
-	server: Pick<Server, 'setRequestHandler'>,
-	handlers: ReturnType<typeof createToolHandlers<AnyRouter, CallToolResult>>
-): readonly string[] {
+	const handlers = createToolHandlers(tools, options)
 	server.setRequestHandler('tools/list', handlers.list)
 	server.setRequestHandler('tools/call', (request, ctx) =>
 		handlers.call(
@@ -56,5 +52,5 @@ function install(
 			ctx.mcpReq.signal
 		)
 	)
-	return handlers.names
+	return tools.names
 }

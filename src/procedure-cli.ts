@@ -1,7 +1,6 @@
 import {
 	type AnyProcedure,
 	type AnyRouter,
-	call,
 	type InferRouterInitialContext,
 	walkProcedureContractsSync
 } from '@orpc/server'
@@ -12,11 +11,14 @@ import {
 	defineCommand
 } from 'hanzio/cli'
 import { z } from 'zod/v4'
-import { withAuditChannel } from './audit/bridge.js'
-import { procedureDefinition, soleSchema } from './compatibility.js'
+import {
+	isProcedure,
+	procedureDefinition,
+	soleSchema
+} from './compatibility.js'
 import { isExpectedClientError } from './expected-client-error.js'
 import { type FnMeta, readFnMeta } from './meta.js'
-import { formatExpectedError } from './tool-errors.js'
+import { callProcedure, formatExpectedError } from './tool-errors.js'
 import type { MaybePromise } from './types.js'
 
 export type ProcedureCommandsOptions<C, R extends AnyRouter = AnyRouter> = {
@@ -55,8 +57,8 @@ export function procedureCommands<C = unknown, R extends AnyRouter = AnyRouter>(
 ): CommandGroup<C> {
 	const filter = options.filter ?? optedIn
 	const commands: Record<string, Command<C> | CommandGroup<C>> = {}
-	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		const procedure = contract as AnyProcedure
+	const unresolved = walkProcedureContractsSync(router, (procedure, path) => {
+		if (!isProcedure(procedure)) return
 		const meta = readFnMeta(procedure)
 		if (!filter(meta)) return
 		const segments = path.map(kebab)
@@ -68,11 +70,7 @@ export function procedureCommands<C = unknown, R extends AnyRouter = AnyRouter>(
 				const group: Record<string, Command<C> | CommandGroup<C>> = {}
 				target[segment] = group
 				target = group
-			} else if (
-				typeof existing === 'object' &&
-				existing !== null &&
-				!('run' in existing)
-			) {
+			} else if (!('run' in existing)) {
 				target = existing as Record<string, Command<C> | CommandGroup<C>>
 			} else {
 				throw new TypeError(
@@ -123,12 +121,14 @@ function toCommand<C, R extends AnyRouter>(
 				? await options.context(ctx.context, meta)
 				: ctx.context
 			try {
-				const callContext = withAuditChannel(procedure, context, 'cli')
 				// The flags were validated against this schema; the procedure parses
 				// them again, like any nested call with a parsed value.
-				return await call(procedure, input ? parsed : undefined, {
-					context: callContext as Record<never, never>
-				})
+				return await callProcedure(
+					procedure,
+					input ? parsed : undefined,
+					context,
+					'cli'
+				)
 			} catch (error) {
 				// A refusal the caller drives (auth, permission, not found, expected
 				// domain error) reads as a message, not a crash with a stack trace.
