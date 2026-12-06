@@ -144,16 +144,14 @@ export function createMastraTool<TProc extends AnyProcedure>(
 			}
 			const requestContext = ctx?.requestContext as RequestContext | undefined
 			let context: unknown
-			if (requestContext) {
-				if (options.context) {
-					try {
-						context = await options.context(requestContext)
-					} catch (error) {
-						fail(error)
-					}
-				} else {
-					context = requestContext.get(contextKey)
-				}
+			try {
+				context =
+					requestContext &&
+					(options.context
+						? await options.context(requestContext)
+						: requestContext.get(contextKey))
+			} catch (error) {
+				fail(error)
 			}
 			if (!context) {
 				throw new Error(
