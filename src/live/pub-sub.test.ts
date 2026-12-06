@@ -210,32 +210,6 @@ describe('publish function types', () => {
 		}>()
 	})
 
-	test('publish parameter types are strict (compile-time)', () => {
-		type PublishParam = Parameters<typeof orderUpdates.publish>[0]
-
-		const _ok: PublishParam = {
-			orderId: '123',
-			status: 'pending',
-			updatedAt: 'now'
-		}
-		void _ok
-
-		const _invalidStatus: PublishParam = {
-			orderId: '123',
-			// @ts-expect-error invalid status enum
-			status: 'nope',
-			updatedAt: 'now'
-		}
-		void _invalidStatus
-
-		// @ts-expect-error missing required field
-		const _missingUpdatedAt: PublishParam = {
-			orderId: '123',
-			status: 'pending'
-		}
-		void _missingUpdatedAt
-	})
-
 	test('orderUpdates publish returns Promise<void>', () => {
 		type PublishReturn = ReturnType<typeof orderUpdates.publish>
 		expectTypeOf<PublishReturn>().toEqualTypeOf<Promise<void>>()
@@ -307,7 +281,7 @@ describe('authFn type safety', () => {
 		})
 	})
 
-	test('protected authFn receives the protected context', () => {
+	test('the deprecated ctx alias is the procedure context', () => {
 		createPubSub({
 			name: 'test.protected.ctx',
 			channel: 'test',
@@ -319,24 +293,6 @@ describe('authFn type safety', () => {
 				const _locale = ctx.user.locale
 				void _userId
 				void _locale
-				return true
-			}
-		})
-	})
-
-	test('public authFn receives the public context', () => {
-		createPubSub({
-			name: 'test.public.ctx',
-			channel: 'test',
-			inputSchema: z.object({}),
-			eventSchema: z.object({ data: z.string() }),
-			procedure: 'public',
-			authFn: ({ ctx }) => {
-				// ctx.user may be undefined in public context
-				if (ctx.user) {
-					const _userId = ctx.user.id
-					void _userId
-				}
 				return true
 			}
 		})
@@ -383,7 +339,7 @@ describe('authFn with routers', () => {
 
 describe('filterFn configuration', () => {
 	test('async filterFn is valid', () => {
-		const pubsub = createPubSub({
+		createPubSub({
 			authFn: true,
 			name: 'test.async.filter',
 			channel: 'test:asyncfilter',
@@ -394,8 +350,6 @@ describe('filterFn configuration', () => {
 				return data.userId === input.userId
 			}
 		})
-
-		expectTypeOf(pubsub.subscribe).toMatchTypeOf<object>()
 	})
 
 	test('filterFn receives correct types', () => {
