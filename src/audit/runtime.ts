@@ -40,8 +40,6 @@ export type RuntimeAuditConfig = AuditConfig<
 const INVALID_TRACE_ID = '00000000000000000000000000000000'
 const INVALID_SPAN_ID = '0000000000000000'
 
-const ANONYMOUS_ACTOR: AuditActor = { id: 'anonymous', type: 'anonymous' }
-
 /** Default denial classifier: true when `errorCodeOf(error)` is `'UNAUTHORIZED'` or `'FORBIDDEN'`. */
 export function isDeniedAuditError(error: unknown): boolean {
 	const code = errorCodeOf(error)
@@ -609,7 +607,11 @@ export function createAuditRuntime(config: RuntimeAuditConfig) {
 				},
 				{}
 			)
-			const actor = resolvedActor.actor ?? ANONYMOUS_ACTOR
+			// A fresh object per event, so a sink mutating one event cannot leak into the next.
+			const actor = resolvedActor.actor ?? {
+				id: 'anonymous',
+				type: 'anonymous'
+			}
 			const tenantId =
 				adHoc?.tenantId !== undefined ? adHoc.tenantId : resolvedActor.tenantId
 

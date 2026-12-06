@@ -301,6 +301,32 @@ describe('opt-in audit logging (Slice 1)', () => {
 		expect(events[0]!.correlation.spanId).toBeUndefined()
 	})
 
+	test('a sink mutating an anonymous actor does not change later events', async () => {
+		const events: AuditEvent[] = []
+		const { fn } = createFn({
+			procedures: { public: base },
+			default: 'public',
+			logger: () => quiet,
+			audit: {
+				sink: (batch) => {
+					for (const event of batch) {
+						events.push(structuredClone(event))
+						event.actor.id = 'mutated'
+					}
+				},
+				onError: () => {},
+				resolveActor: () => undefined
+			}
+		})
+		const ping = fn({ name: 'ping', audit: true, handler: () => 'ok' })
+		await call(ping, undefined, { context: {} })
+		await call(ping, undefined, { context: {} })
+		expect(events.map((event) => event.actor)).toEqual([
+			{ id: 'anonymous', type: 'anonymous' },
+			{ id: 'anonymous', type: 'anonymous' }
+		])
+	})
+
 	test('skips declarative target/metadata on pre-middleware denials, redacts captureInput by default, and validates metadata shape', async () => {
 		const events: AuditEvent[] = []
 		const errorLog: Array<{ phase: AuditErrorPhase; error: unknown }> = []
