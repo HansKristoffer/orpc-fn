@@ -206,7 +206,7 @@ These limits are deliberate; changing one needs a consumer that requires it.
 - Replay is capped and expires. It covers short reconnects, not durable resume.
 - Event IDs deduplicate overlap between backlog and live delivery. They do not give exactly-once delivery or snapshot/delta consistency, so full-snapshot invalidation is the default. Reducers must use revisions or be idempotent ([example](../examples/adoption/revisions.ts)).
 - After a lost connection or a queue overflow, live queries reload a snapshot. Raw event streams throw `SERVICE_UNAVAILABLE` instead of continuing with a silent gap.
-- A stream keeps the authorization it had when it opened. `reauthorize` checks before updates; `maxStreamAgeMs` bounds how long that lasts by ending streams, which the client helpers reopen with a fresh context. Immediate revocation closes the affected streams in the app.
+- Middleware and context keep what they resolved when the stream opened; the route's guards rerun before each `fnLive` update (`rerunGuards`), and `reauthorize` adds a check of its own; `maxStreamAgeMs` bounds how long that lasts by ending streams, which the client helpers reopen with a fresh context. Immediate revocation closes the affected streams in the app.
 - `safePublish` suppresses a broker error. It does not retry or make publication durable: reliable notification is an app-owned outbox.
 - `shutdown()` closes the transport only with `ownsTransport: true`, because apps share transports. A custom transport that cannot be cancelled may finish initializing after shutdown; its late subscription is released.
 - Redis Lua batching targets standalone Redis. Cluster needs its own adapter, a hash-slot contract and integration tests.
