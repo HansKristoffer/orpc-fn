@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { call, os } from '@orpc/server'
 import { z } from 'zod'
-import { createFn } from '../index.js'
+import { createFn, defineMeta } from '../index.js'
 import { encodePayload } from './codec.js'
 import { memoryTransport } from './memory.js'
 import type { PubSubTransport } from './transport.js'
@@ -206,7 +206,7 @@ test('pubsub guards, extras and completion run through the common policy', async
 			extras++
 			return {}
 		},
-		meta: {} as { audit?: boolean },
+		meta: defineMeta<{ audit?: boolean }>(),
 		guards: { permission: (allow: boolean) => allow },
 		pubsub: { transport: memoryTransport() }
 	})

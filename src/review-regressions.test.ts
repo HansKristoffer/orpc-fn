@@ -8,7 +8,7 @@ import {
 } from '@orpc/server'
 import { z } from 'zod'
 import { createPubSub, fn, fnLive, quiet } from '../tests/fixture.js'
-import { createFn } from './index.js'
+import { createFn, defineMeta } from './index.js'
 import { memoryTransport } from './live/memory.js'
 
 describe('#1 guard and meta keys cannot shadow route options', () => {
@@ -28,7 +28,7 @@ describe('#1 guard and meta keys cannot shadow route options', () => {
 			procedures: { public: os },
 			default: 'public',
 			// Metadata may share names with route options inside its namespace.
-			meta: {} as { summary?: string }
+			meta: defineMeta<{ summary?: string }>()
 		})
 	})
 
@@ -36,7 +36,7 @@ describe('#1 guard and meta keys cannot shadow route options', () => {
 		createFn({
 			procedures: { public: os },
 			default: 'public',
-			meta: {} as { readOnly?: boolean },
+			meta: defineMeta<{ readOnly?: boolean }>(),
 			// Guards and namespaced metadata may share a name.
 			guards: { readOnly: (_value: boolean) => {} }
 		})
