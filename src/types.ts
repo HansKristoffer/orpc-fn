@@ -15,7 +15,7 @@ import type {
 } from '@orpc/server'
 import type { AuditRecorder, RouteAuditOption } from './audit/types.js'
 import type { BoundCall } from './bound-call.js'
-import type { NativeErrors, OpenAPIRoute } from './compatibility.js'
+import type { OpenAPIRoute } from './compatibility.js'
 import type { FnLogger } from './logger.js'
 import type { SpanLike } from './otel.js'
 
@@ -121,15 +121,18 @@ export type RejectKeys<T, K extends PropertyKey, TMessage extends string> = {
 }
 
 /** Params every handler receives; extras may not reuse these names. */
-export type HandlerParamKey =
-	| 'input'
-	| 'context'
-	| 'call'
-	| 'signal'
-	| 'span'
-	| 'logger'
-	| 'errors'
-	| 'lastEventId'
+export const HANDLER_PARAM_KEYS = [
+	'input',
+	'context',
+	'call',
+	'signal',
+	'span',
+	'logger',
+	'errors',
+	'lastEventId'
+] as const
+
+export type HandlerParamKey = (typeof HANDLER_PARAM_KEYS)[number]
 
 /** Params handlers receive when `createFn({ audit })` is configured. */
 export type AuditHandlerParamKey = HandlerParamKey | 'audit'
@@ -171,8 +174,6 @@ export type CurrentContextOf<TBuilder> =
 	>
 		? MergedContext<TInitial, TInjected>
 		: never
-
-export type ErrorMapOf<TBuilder> = NativeErrors<ProcedureOf<TBuilder>>
 
 /** Pre-extracted builder types so `fn()`/`fnLive()`/`createPubSub()` do not re-extract `ProcedureOf<TBuilder>` per route. */
 export type ProcedureSpec = {
@@ -368,11 +369,7 @@ export type HandlerBaseParams<
 			span: TDef['span'] | undefined
 			logger: TDef['logger']
 			lastEventId: string | undefined
-			errors: ORPCErrorConstructorMap<
-				[TErrors] extends [never]
-					? TDef['procedures'][TKey]['errors']
-					: ResolvedErrorMap<TDef, TKey, TErrors>
-			>
+			errors: ORPCErrorConstructorMap<ResolvedErrorMap<TDef, TKey, TErrors>>
 		}
 >
 
@@ -450,9 +447,7 @@ export type FnProcedure<
 	TDef['procedures'][TKey]['injected'],
 	TInputSchema,
 	TOutputSchema,
-	[TErrors] extends [never]
-		? TDef['procedures'][TKey]['errors']
-		: ResolvedErrorMap<TDef, TKey, TErrors>,
+	ResolvedErrorMap<TDef, TKey, TErrors>,
 	TDef['meta'],
 	TKey
 >
