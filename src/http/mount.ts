@@ -379,11 +379,6 @@ export function prefixMatcher(prefix: Path): (path: string) => boolean {
 	return (path) => path === base || path.startsWith(baseWithSlash)
 }
 
-/** Whether `path` is `prefix` or below it, as oRPC's handlers match. */
-export function matchesPrefix(path: string, prefix: Path): boolean {
-	return prefixMatcher(prefix)(path)
-}
-
 const MOUNT_REQUEST = Symbol('orpc-fn.mountRequest')
 type MountRequest = {
 	started: number
@@ -479,7 +474,7 @@ function isStreamedBatch<T extends Context>(
 	const mode = request.headers['orpc-batch']
 	return (
 		(Array.isArray(mode) ? mode.at(-1) : mode) === 'streaming' &&
-		(response.body instanceof ReadableStream || isEventIterator(response.body))
+		response.body instanceof ReadableStream
 	)
 }
 
@@ -792,17 +787,23 @@ export function createMounts<R extends AnyRouter, H>(
 	})
 
 	const statusMap = options.errorStatusMap
-	const isExpectedError =
-		options.isExpectedError ??
-		((error: unknown) => isExpectedWithStatusMap(error, statusMap))
+	const isExpectedError = (error: unknown) => {
+		if (options.isExpectedError)
+			try {
+				return options.isExpectedError(error)
+			} catch {
+				// A broken rule still reports what the default calls unexpected.
+			}
+		return isExpectedWithStatusMap(error, statusMap)
+	}
 	const report = (
 		error: unknown,
 		{ request }: { request: { url: string; method: string } }
 	) => {
+		if (isExpectedError(error)) return
 		try {
-			if (isExpectedError(error)) return
 			options.onError?.(error, {
-				url: new URL(request.url, 'http://localhost').pathname,
+				url: pathnameOf(request.url),
 				method: request.method
 			})
 		} catch {

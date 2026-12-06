@@ -689,6 +689,25 @@ for (const adapter of adapters) {
 			])
 		})
 
+		test('an isExpectedError that throws falls back to the default rule', async () => {
+			const onError = mock(
+				(_error: unknown, _request: { url: string; method: string }) => {}
+			)
+			const url = await serve({
+				onError,
+				errorStatusMap: { UPSTREAM_DOWN: 502 },
+				isExpectedError: () => {
+					throw new Error('broken rule')
+				}
+			})
+			for (const path of ['crash', 'missing', 'upstream'])
+				await raw(`${url}/rpc/${path}`, { body: rpcBody() })
+			expect(onError.mock.calls.map(([, request]) => request)).toEqual([
+				{ url: '/rpc/crash', method: 'POST' },
+				{ url: '/rpc/upstream', method: 'POST' }
+			])
+		})
+
 		test('AsyncLocalStorage around the handler reaches procedures, batched or not', async () => {
 			const url = await serve({}, true)
 			const client: RouterClient<Router> = createORPCClient(
