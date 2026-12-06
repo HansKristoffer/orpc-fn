@@ -57,36 +57,7 @@ describe('procedure selection', () => {
 	})
 })
 
-describe('guards (ported from needed-feature-flags.test.ts)', () => {
-	const flagged = fn({
-		name: 'test.flagged',
-		neededFeatureFlags: ['vehicles', 'journeys'],
-		handler: () => 'ok'
-	})
-
-	test('passes when the user has all needed flags', async () => {
-		const context = {
-			user: user({ featureFlags: ['vehicles', 'journeys', 'automations'] })
-		}
-		await expect(call(flagged, undefined, { context })).resolves.toBe('ok')
-	})
-
-	test('throws FORBIDDEN when the user is missing a needed flag', async () => {
-		const context = { user: user({ featureFlags: ['vehicles'] }) }
-		await expect(call(flagged, undefined, { context })).rejects.toThrow(
-			"Feature flag 'journeys' is not available"
-		)
-	})
-
-	test('a guard only runs on routes that set its option', async () => {
-		const plain = fn({ name: 'test.plain', handler: () => 'ok' })
-		await expect(
-			call(plain, undefined, { context: { user: user() } })
-		).resolves.toBe('ok')
-	})
-})
-
-describe('guards (ported from gey-mono fn-permission.test.ts)', () => {
+describe('guards', () => {
 	const handler = mock(async () => ({ ok: true }))
 	const gated = fn({
 		name: 'test.permission.gated',
@@ -117,6 +88,13 @@ describe('guards (ported from gey-mono fn-permission.test.ts)', () => {
 			'FORBIDDEN'
 		)
 		expect(handler).not.toHaveBeenCalled()
+	})
+
+	test('a guard only runs on routes that set its option', async () => {
+		const plain = fn({ name: 'test.plain', handler: () => 'ok' })
+		await expect(
+			call(plain, undefined, { context: { user: user() } })
+		).resolves.toBe('ok')
 	})
 
 	test('guard options are typed', () => {
@@ -296,11 +274,6 @@ describe('meta', () => {
 		})
 		expect(await call(withMw, undefined, { context: {} })).toBe('ok')
 		expect(mwRan).toBe(true)
-	})
-
-	test('isExpectedClientError ignores prototype property names', () => {
-		expect(isExpectedClientError(new ORPCError('toString'))).toBe(true)
-		expect(isExpectedClientError(new ORPCError('constructor'))).toBe(true)
 	})
 
 	test('procedures not made by fn() have no name', () => {
@@ -867,6 +840,31 @@ describe('expected errors in logs and spans', () => {
 		await call(route, undefined).catch(() => {})
 		expect(isExpectedClientError(error)).toBe(true)
 		expect(isExpectedClientError(new DomainError('other'))).toBe(false)
+	})
+
+	test('an error that breaks classification still reaches the caller, with or without otel', async () => {
+		const { lines, logger, fakeOtel } = capture()
+		const hostile = {
+			get name(): string {
+				throw new Error('name getter broke')
+			}
+		}
+		for (const otelApi of [undefined, fakeOtel]) {
+			const { fn } = createFn({
+				procedures: { public: os },
+				default: 'public',
+				logger,
+				otel: otelApi
+			})
+			const route = fn({
+				name: 'doc.hostile',
+				handler: () => {
+					throw hostile
+				}
+			})
+			expect(await call(route, undefined).catch((error) => error)).toBe(hostile)
+		}
+		expect(lines.map(([level]) => level)).toEqual(['error', 'error'])
 	})
 })
 

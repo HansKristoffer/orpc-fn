@@ -1,4 +1,4 @@
-import type { RouterContract } from '@orpc/contract'
+import type { AnyProcedureContract, RouterContract } from '@orpc/contract'
 import {
 	type AnyRouter,
 	type AnyProcedure,
@@ -37,25 +37,52 @@ export function createRouter<T extends AnyRouter>(routes: T): Readonly<T> {
  */
 export function walkProcedures(
 	router: AnyRouter | RouterContract,
-	callback: (procedure: AnyProcedure, path: readonly string[]) => void
+	callback: ProcedureCallback
 ): void {
-	const unresolved = walkProcedureContractsSync(router, (entry, path) => {
-		if (isProcedure(entry)) callback(entry, path)
-	})
+	const unresolved = walkProcedureContractsSync(
+		router,
+		proceduresOnly(callback)
+	)
 	if (unresolved.length)
 		throw new TypeError(
 			'orpc-fn: resolve lazy routers with unlazyRouter before walkProcedures'
 		)
 }
 
+/** @internal `walkProcedures` that resolves lazy routers first. */
+export async function walkProceduresAsync(
+	router: AnyRouter | RouterContract,
+	callback: ProcedureCallback
+): Promise<void> {
+	await walkProcedureContractsAsync(router, proceduresOnly(callback))
+}
+
+type ProcedureCallback = (
+	procedure: AnyProcedure,
+	path: readonly string[]
+) => void
+
+const proceduresOnly =
+	(callback: ProcedureCallback) =>
+	(entry: AnyProcedure | AnyProcedureContract, path: readonly string[]) => {
+		if (isProcedure(entry)) callback(entry, path)
+	}
+
+const collectStreamPaths =
+	(paths: string[][]) =>
+	(entry: AnyProcedure | AnyProcedureContract, path: readonly string[]) => {
+		if (readFnMeta(entry).stream) paths.push([...path])
+	}
+
 /** Serialize these paths to a frontend module; this helper belongs on the server. */
 export function createStreamManifest(
 	router: AnyRouter
 ): readonly (readonly string[])[] {
 	const paths: string[][] = []
-	const unresolved = walkProcedureContractsSync(router, (contract, path) => {
-		if (readFnMeta(contract).stream) paths.push([...path])
-	})
+	const unresolved = walkProcedureContractsSync(
+		router,
+		collectStreamPaths(paths)
+	)
 	if (unresolved.length)
 		throw new TypeError(
 			'orpc-fn: lazy routers require createStreamManifestAsync'
@@ -68,9 +95,7 @@ export async function createStreamManifestAsync(
 	router: AnyRouter
 ): Promise<readonly (readonly string[])[]> {
 	const paths: string[][] = []
-	await walkProcedureContractsAsync(router, (contract, path) => {
-		if (readFnMeta(contract).stream) paths.push([...path])
-	})
+	await walkProcedureContractsAsync(router, collectStreamPaths(paths))
 	return paths
 }
 

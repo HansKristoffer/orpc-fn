@@ -14,9 +14,7 @@ function ownStatus(
 
 function statusOf(code: string, statusMap?: Record<string, number>): number {
 	return (
-		ownStatus(statusMap, code) ??
-		ownStatus(COMMON_ERROR_STATUSES as Record<string, number>, code) ??
-		400
+		ownStatus(statusMap, code) ?? ownStatus(COMMON_ERROR_STATUSES, code) ?? 400
 	)
 }
 

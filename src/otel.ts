@@ -57,10 +57,7 @@ export type SpanOf<TOtel> =
 	TOtel extends OtelApiLike<infer TSpan> ? TSpan : SpanLike
 
 /** Called once when a span's work is done, before the span ends. */
-export type OnSettled = (
-	span: SpanLike | undefined,
-	...error: [] | [unknown]
-) => void
+type OnSettled = (span: SpanLike | undefined, ...error: [] | [unknown]) => void
 
 export type Tracing = {
 	/** True when an OpenTelemetry tracer is configured. */
@@ -111,36 +108,46 @@ function makeStreamScope(otel: OtelApiLike, active: unknown): StreamScope {
 	}
 }
 
-const NOOP_TRACING: Tracing = {
-	enabled: false,
-	async inSpan(_name, _kind, fn, onSettled) {
-		if (!onSettled) return fn(undefined)
-		let result: Awaited<ReturnType<typeof fn>>
-		try {
-			result = await fn(undefined)
-		} catch (error) {
+/**
+ * Awaits `fn`, then runs `onSettled` and `end` once: right away, or when the
+ * stream it resolved to ends (each step inside `scope`).
+ */
+async function runInSpan<T>(
+	fn: (span: SpanLike | undefined) => Promise<T>,
+	span: SpanLike | undefined,
+	onSettled: OnSettled | undefined,
+	end: Tracing['end'],
+	scope?: StreamScope
+): Promise<T> {
+	const settle = (...error: [] | [unknown]) => {
+		if (onSettled) {
 			try {
-				onSettled(undefined, error)
+				onSettled(span, ...error)
 			} catch {
 				/* Telemetry callbacks cannot replace the original result. */
 			}
-			throw error
 		}
-		if (isAsyncIteratorObject(result)) {
-			return onStreamEnd(result, (...error) => {
-				try {
-					onSettled(undefined, ...error)
-				} catch {
-					/* Telemetry callbacks cannot replace the original result. */
-				}
-			}) as typeof result
-		}
-		try {
-			onSettled(undefined)
-		} catch {
-			/* Telemetry callbacks cannot replace the original result. */
-		}
-		return result
+		end(span, ...error)
+	}
+	let result: T
+	try {
+		result = await fn(span)
+	} catch (error) {
+		settle(error)
+		throw error
+	}
+	if (isAsyncIteratorObject(result)) {
+		return onStreamEnd(result, settle, scope) as T
+	}
+	settle()
+	return result
+}
+
+export const NOOP_TRACING: Tracing = {
+	enabled: false,
+	async inSpan(_name, _kind, fn, onSettled) {
+		if (!onSettled) return fn(undefined)
+		return runInSpan(fn, undefined, onSettled, NOOP_TRACING.end)
 	},
 	startSpan: () => undefined,
 	end() {}
@@ -152,8 +159,9 @@ export function createTracing(
 	 * Errors the caller drives (4xx, aborts). Their span keeps an unset status
 	 * and no exception event, as OpenTelemetry asks of server spans, so the
 	 * caller's text stays out of the trace; `fn.error_code` still names them.
+	 * Must not throw.
 	 */
-	isExpectedError: (error: unknown) => boolean = () => false
+	isExpectedError: (error: unknown) => boolean
 ): Tracing {
 	if (!otel) return NOOP_TRACING
 	let tracer: TracerLike<SpanLike> | undefined
@@ -173,13 +181,7 @@ export function createTracing(
 		} else {
 			const code = errorCodeOf(error[0])
 			if (code !== undefined) safeSpan.setAttribute('fn.error_code', code)
-			let expected = false
-			try {
-				expected = isExpectedError(error[0])
-			} catch {
-				/* A failing classifier treats the error as unexpected. */
-			}
-			if (!expected) {
+			if (!isExpectedError(error[0])) {
 				safeSpan.setStatus({
 					code: otel.SpanStatusCode.ERROR,
 					message: errorMessageOf(error[0])
@@ -190,69 +192,33 @@ export function createTracing(
 		safeSpan.end()
 	}
 
-	const settle = (
-		onSettled: OnSettled | undefined,
-		span: SpanLike | undefined,
-		...error: [] | [unknown]
-	) => {
-		if (onSettled) {
-			try {
-				onSettled(span, ...error)
-			} catch {
-				/* Telemetry callbacks cannot replace the original result. */
-			}
-		}
-		end(span, ...error)
-	}
-
 	return {
 		enabled: true,
 		inSpan(name, kind, fn, onSettled) {
-			const run = async (
-				rawSpan: SpanLike | undefined,
-				active?: unknown,
-				hasActive = false
-			): Promise<Awaited<ReturnType<typeof fn>>> => {
-				const span = rawSpan ? protectSpan(rawSpan) : undefined
-				let result: Awaited<ReturnType<typeof fn>>
-				try {
-					result = await fn(span)
-				} catch (error) {
-					settle(onSettled, span, error)
-					throw error
-				}
-				if (isAsyncIteratorObject(result)) {
-					const scope = hasActive ? makeStreamScope(otel, active) : undefined
-					return onStreamEnd(
-						result,
-						(...error) => settle(onSettled, span, ...error),
-						scope
-					) as typeof result
-				}
-				settle(onSettled, span)
-				return result
-			}
-
-			let started: Promise<Awaited<ReturnType<typeof fn>>> | undefined
+			let started: ReturnType<typeof fn> | undefined
 			try {
 				return activeTracer.startActiveSpan(
 					name,
 					{ kind: otel.SpanKind[kind] },
 					(span) => {
-						let active: unknown
-						let hasActive = false
+						let scope: StreamScope | undefined
 						try {
-							active = otel.context.active()
-							hasActive = true
+							scope = makeStreamScope(otel, otel.context.active())
 						} catch {
 							/* Fall back to the span without scope restoration. */
 						}
-						started = run(span, active, hasActive)
+						started = runInSpan(
+							fn,
+							span ? protectSpan(span) : undefined,
+							onSettled,
+							end,
+							scope
+						)
 						return started
 					}
 				)
 			} catch {
-				return started ?? run(undefined)
+				return started ?? runInSpan(fn, undefined, onSettled, end)
 			}
 		},
 		startSpan(name, kind, attributes) {
