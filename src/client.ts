@@ -37,29 +37,9 @@ const TANSTACK_OPERATION_CONTEXT = Symbol.for(
 /** `query`, `infinite`, `mutation`, `streamed` or `live`; undefined for a direct `client.x()` call. */
 function tanstackOperationType(context: object): unknown {
 	const op = (context as Record<symbol, unknown>)[TANSTACK_OPERATION_CONTEXT]
-	if (typeof op !== 'object' || op === null) return undefined
-	return (op as { type?: unknown }).type
-}
-
-function isTanstackStream(context: object): boolean {
-	const type = tanstackOperationType(context)
-	return type === 'live' || type === 'streamed'
-}
-
-function isTanstackQuery(context: object): boolean {
-	const type = tanstackOperationType(context)
-	return type === 'query' || type === 'infinite'
-}
-
-function hasCustomContext(context: object): boolean {
-	for (const key in context) {
-		if (Object.hasOwn(context, key)) return true
-	}
-	const symbols = Object.getOwnPropertySymbols(context)
-	for (let i = 0; i < symbols.length; i++) {
-		if (symbols[i] !== TANSTACK_OPERATION_CONTEXT) return true
-	}
-	return false
+	return typeof op === 'object' && op !== null
+		? (op as { type?: unknown }).type
+		: undefined
 }
 
 type PathTrieNode = {
@@ -238,15 +218,23 @@ export function createRpcLink<T extends ClientContext = ClientContext>(
 					// so the batch's empty context is exactly theirs.
 					{ condition: () => true, context: {} as T }
 				],
-				filter: ({ path, context }) =>
-					!(
+				filter: ({ path, context }) => {
+					const operation = tanstackOperationType(context)
+					return !(
 						isStreamCall(context) ||
-						isTanstackStream(context) ||
+						operation === 'live' ||
+						operation === 'streamed' ||
 						Boolean(isManifestStream?.(path)) ||
 						exclude(path) ||
-						(only === 'queries' && !isTanstackQuery(context)) ||
-						(groups === undefined && hasCustomContext(context))
+						(only === 'queries' &&
+							operation !== 'query' &&
+							operation !== 'infinite') ||
+						(groups === undefined &&
+							Reflect.ownKeys(context).some(
+								(key) => key !== TANSTACK_OPERATION_CONTEXT
+							))
 					)
+				}
 			}),
 			...plugins
 		]
