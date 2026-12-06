@@ -11,13 +11,13 @@ import {
 	type PreparedMcpTools,
 	type PrepareMcpToolsOptions,
 	prepareMcpTools
-} from '../mcp.js'
+} from './core.js'
 
 export {
 	formatMcpResult,
 	prepareMcpTools,
 	type PreparedMcpTools
-} from '../mcp.js'
+} from './core.js'
 
 export type RegisterMcpToolsOptions<R extends AnyRouter> =
 	PrepareMcpToolsOptions & RegisterPreparedMcpToolsOptions<R>
