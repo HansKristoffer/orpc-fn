@@ -217,7 +217,7 @@ export function useLiveQuery<
 	const latest = useRef({ raw, subKeyHash, options })
 	latest.current = { raw, subKeyHash, options }
 	const [writer] = useState(() =>
-		createLiveEventWriter<TStreamEvent, TData>(queryClient, () => ({
+		createLiveEventWriter<TStreamEvent, TData>(queryClient, hashKey, () => ({
 			queryKey: latest.current.raw.queryKey,
 			subscriptionKey: latest.current.subKeyHash,
 			applyEvent: latest.current.options.applyEvent,
@@ -225,7 +225,7 @@ export function useLiveQuery<
 		}))
 	)
 
-	const { status } = useOrpcSubscription(subInput, subscribe, {
+	const { status } = useOrpcSubscription(subInput, writer.track(subscribe), {
 		enabled: options.enabled,
 		pauseWhenUnfocused: options.pauseWhenUnfocused,
 		onError: options.onError,

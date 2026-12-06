@@ -517,10 +517,12 @@ export function liveQueryOptions<TInput, TRouteData, TData>(
  * only while the stream's own input is still the subscription input: the
  * input changes synchronously but the stream is torn down asynchronously, so
  * a frame in flight from the previous subscription would otherwise land in
- * the new key (and, with `staleTime: Infinity`, stay there).
+ * the new key (and, with `staleTime: Infinity`, stay there). The stream's
+ * input is the one it opened with, recorded by `track`.
  */
 export function createLiveEventWriter<TStreamEvent, TData>(
 	queryClient: LiveQueryCache,
+	hash: (key: readonly unknown[]) => string,
 	current: () => {
 		queryKey: QueryKeyLike
 		subscriptionKey: string
@@ -530,12 +532,22 @@ export function createLiveEventWriter<TStreamEvent, TData>(
 			| undefined
 	}
 ) {
+	let openingKey: string | null = null
 	let openConnectionId: number | null = null
 	let openKey: string | null = null
 	return {
+		/** Wrap the subscribe call, to record the input each stream opens with. */
+		track<TArgs extends [unknown, ...unknown[]], TResult>(
+			subscribe: (...args: TArgs) => TResult
+		) {
+			return (...args: TArgs): TResult => {
+				openingKey = serializeInputKey(args[0], hash)
+				return subscribe(...args)
+			}
+		},
 		connect(connectionId: number) {
 			openConnectionId = connectionId
-			openKey = current().subscriptionKey
+			openKey = openingKey
 		},
 		event(event: TStreamEvent, connectionId: number) {
 			const { queryKey, subscriptionKey, applyEvent, onEvent } = current()

@@ -697,6 +697,7 @@ export function useLiveQuery<
 	const subHash = computed(() => serializeInputKey(subInput.value, hashKey))
 	const writer = createLiveEventWriter<TStreamEvent, TData>(
 		queryClient,
+		hashKey,
 		() => ({
 			queryKey: resolvedQuery.value.raw.queryKey,
 			subscriptionKey: subHash.value,
@@ -705,17 +706,21 @@ export function useLiveQuery<
 		})
 	)
 
-	const subscription = useOrpcSubscription(subInput, subscribeFn, {
-		immediate: options.immediate,
-		respectVisibility: options.respectVisibility,
-		onError: options.onError,
-		maxEvents: 1,
-		orpc: getO,
-		onConnect: writer.connect,
-		onEvent: (event, meta) => {
-			if (meta) writer.event(event, meta.connectionId)
+	const subscription = useOrpcSubscription(
+		subInput,
+		(o) => writer.track(subscribeFn(o)),
+		{
+			immediate: options.immediate,
+			respectVisibility: options.respectVisibility,
+			onError: options.onError,
+			maxEvents: 1,
+			orpc: getO,
+			onConnect: writer.connect,
+			onEvent: (event, meta) => {
+				if (meta) writer.event(event, meta.connectionId)
+			}
 		}
-	})
+	)
 
 	const query = useVueQuery<TData, TError>(
 		computed(() => {
