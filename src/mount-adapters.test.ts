@@ -14,7 +14,7 @@ import { createORPCClient } from '@orpc/client'
 import { ORPCError, os, type RouterClient } from '@orpc/server'
 import { CORSHandlerPlugin } from '@orpc/server/plugins'
 import { z } from 'zod'
-import { captureStreamingBatch } from '../tests/batch.js'
+import { captureBatch } from '../tests/batch.js'
 import { quiet } from '../tests/fixture.js'
 import {
 	createRpcLink,
@@ -278,6 +278,8 @@ function raw(
 		body?: string
 		/** Send the body without a content-length. */
 		chunked?: boolean
+		/** The body is binary, as a latin1 string. */
+		latin1?: boolean
 	} = {}
 ): Promise<RawResponse> {
 	return new Promise((resolve, reject) => {
@@ -298,8 +300,12 @@ function raw(
 			}
 		)
 		req.on('error', reject)
-		if (init.chunked && init.body !== undefined) req.write(init.body)
-		req.end(init.chunked ? undefined : init.body)
+		const body =
+			init.body !== undefined && init.latin1
+				? Buffer.from(init.body, 'latin1')
+				: init.body
+		if (init.chunked && body !== undefined) req.write(body)
+		req.end(init.chunked ? undefined : body)
 	})
 }
 
@@ -486,7 +492,7 @@ for (const adapter of adapters) {
 
 		test('a streamed batch claims no total: its header is written when the first result is ready', async () => {
 			const url = await serve()
-			const batch = await captureStreamingBatch(['big', 'slow'])
+			const batch = await captureBatch(['big', 'slow'])
 			const stream = await openStream(`${url}${batch.path}`, {
 				headers: batch.headers,
 				body: batch.body
@@ -508,7 +514,7 @@ for (const adapter of adapters) {
 
 		test('overlapping work is timed once: handler and timed() report wall-clock, within the total', async () => {
 			const url = await serve()
-			const batch = await captureStreamingBatch(['slow', 'slow', 'slow'])
+			const batch = await captureBatch(['slow', 'slow', 'slow'])
 			setTimeout(releaseSlow, 20)
 			const response = await raw(`${url}${batch.path}`, {
 				headers: { ...batch.headers, 'orpc-batch': 'buffered' },
@@ -567,6 +573,13 @@ for (const adapter of adapters) {
 			const gzip = await call('gzip')
 			expect(gzip.headers['content-encoding']).toBe('gzip')
 			expect(decode(gzip)).toEqual({ json: { rows } })
+			// The higher q wins; q=0 refuses.
+			for (const [accept, encoding] of [
+				['gzip;q=0.5, br;q=0.9', 'br'],
+				['gzip;q=0.9, br;q=0.5', 'gzip'],
+				['gzip;q=0, identity', undefined]
+			] as const)
+				expect((await call(accept)).headers['content-encoding']).toBe(encoding)
 
 			const identity = await call()
 			expect(identity.headers['content-encoding']).toBeUndefined()
@@ -593,7 +606,7 @@ for (const adapter of adapters) {
 		for (const encoding of ['br', 'gzip'] as const) {
 			test(`a ${encoding} batch stream delivers a result before a slower one`, async () => {
 				const url = await serve()
-				const batch = await captureStreamingBatch(['big', 'slow'])
+				const batch = await captureBatch(['big', 'slow'])
 				const stream = await openStream(`${url}${batch.path}`, {
 					headers: { ...batch.headers, 'accept-encoding': encoding },
 					body: batch.body
@@ -606,6 +619,29 @@ for (const adapter of adapters) {
 				expect(await stream.readUntil('"done":true')).toContain('"done":true')
 			})
 		}
+
+		test('a buffered batch with a file is compressed whole, its framing kept', async () => {
+			const url = await serve()
+			const batch = await captureBatch(['big', ['download', { text: 'x,y' }]], {
+				mode: 'buffered'
+			})
+			const response = await raw(`${url}${batch.path}`, {
+				headers: { ...batch.headers, 'accept-encoding': 'br' },
+				body: Buffer.from(batch.body).toString('latin1'),
+				latin1: true
+			})
+			expect(response.headers['content-type']).toBe(
+				'application/vnd.orpc.batch'
+			)
+			expect(response.headers['content-encoding']).toBe('br')
+			expect(response.headers['standard-server']).toBe('file')
+			expect(Number(response.headers['content-length'])).toBe(
+				response.body.byteLength
+			)
+			const text = decodeText(response)
+			expect(text).toContain('"row 1999"')
+			expect(text).toContain('x,y')
+		})
 
 		test('live event streams stay uncompressed and unbuffered', async () => {
 			const url = await serve()
@@ -656,6 +692,25 @@ for (const adapter of adapters) {
 			expect(onError).toHaveBeenCalledTimes(1)
 			expect(onError.mock.calls[0]).toMatchObject([
 				expect.objectContaining({ code: 'UPSTREAM_DOWN' }),
+				{ url: '/rpc/upstream', method: 'POST' }
+			])
+		})
+
+		test('an isExpectedError that throws falls back to the default rule', async () => {
+			const onError = mock(
+				(_error: unknown, _request: { url: string; method: string }) => {}
+			)
+			const url = await serve({
+				onError,
+				errorStatusMap: { UPSTREAM_DOWN: 502 },
+				isExpectedError: () => {
+					throw new Error('broken rule')
+				}
+			})
+			for (const path of ['crash', 'missing', 'upstream'])
+				await raw(`${url}/rpc/${path}`, { body: rpcBody() })
+			expect(onError.mock.calls.map(([, request]) => request)).toEqual([
+				{ url: '/rpc/crash', method: 'POST' },
 				{ url: '/rpc/upstream', method: 'POST' }
 			])
 		})
@@ -941,7 +996,13 @@ for (const adapter of adapters) {
 					info: { title: 'Admin API', version: '1.0.0' }
 				}
 			})
-			const spec = await raw(`${url}/api/spec.json`, { method: 'GET' })
+			const spec = await raw(`${url}/api/spec.json`, {
+				method: 'GET',
+				headers: { 'accept-encoding': 'br' }
+			})
+			// The spec is a JSON file: compressed, still named for download.
+			expect(spec.headers['content-encoding']).toBe('br')
+			expect(spec.headers['content-disposition']).toContain('Admin API.json')
 			const doc = decode(spec)
 			expect(Object.keys(doc.paths)).toEqual(['/echo', '/cached', '/limited'])
 			// errorStatusMap flows into the generated spec so it agrees with the server.
@@ -1117,6 +1178,38 @@ describe('adapter-specific behaviour', () => {
 				openapi: { prefix: '/api' }
 			})
 		).toThrow('needs a filter')
+	})
+
+	test('createNodeHandler compresses around headers middleware set on res', async () => {
+		const handler = createNodeHandler({ router, rpcPrefix: '/rpc' })
+		const server = createServer((req, res) => {
+			// What Express's cors() or a no-transform policy set before the handler.
+			res.setHeader('vary', 'Origin')
+			if (req.headers['x-no-transform'])
+				res.setHeader('cache-control', 'no-transform')
+			void handler(req, res)
+		})
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+		try {
+			const compressed = await raw(`${url}/rpc/big`, {
+				headers: { 'accept-encoding': 'br' },
+				body: rpcBody()
+			})
+			expect(compressed.headers['content-encoding']).toBe('br')
+			expect(compressed.headers.vary).toBe('Origin, accept-encoding')
+			expect(decode(compressed)).toEqual({ json: { rows } })
+
+			const kept = await raw(`${url}/rpc/big`, {
+				headers: { 'accept-encoding': 'br', 'x-no-transform': '1' },
+				body: rpcBody()
+			})
+			expect(kept.headers['content-encoding']).toBeUndefined()
+			expect(decode(kept)).toEqual({ json: { rows } })
+		} finally {
+			server.closeAllConnections()
+			await new Promise<void>((resolve) => server.close(() => resolve()))
+		}
 	})
 
 	test('createNodeHandler: Express-style next, parsed bodies and context errors', async () => {

@@ -1,6 +1,6 @@
 // Shared by orpc-fn/fetch, orpc-fn/node and orpc-fn/hono: the options, the
-// per-request context and the oRPC handler wiring. Each adapter only adds its
-// runtime's handler classes and response compression.
+// per-request context, the oRPC handler wiring and response compression.
+// Each adapter only adds its runtime's handler classes.
 import type {
 	OpenAPIDocument,
 	OpenAPIGeneratorGenerateOptions,
@@ -38,9 +38,10 @@ import {
 	isExpectedWithStatusMap
 } from '../expected-client-error.js'
 import {
-	fitsUnderBytes,
+	compressResponse,
 	hasHeaderToken,
-	MIN_COMPRESS_BYTES
+	type NodeResponse,
+	negotiateEncoding
 } from './compression.js'
 import { allOf, type ProcedureFilter } from '../meta.js'
 import type { OpenApiComponents } from '../openapi.js'
@@ -53,7 +54,7 @@ import {
 	REQUEST_TIMING
 } from '../timing.js'
 
-/** Per-request timings in ms; `fn()` adds `handler_ms`. Sent as Server-Timing. */
+/** Per-request timings in ms, sent as Server-Timing beside the total and handler time. */
 export type RequestTiming = Record<string, number>
 
 const timedWork = new WeakMap<RequestTiming, Map<string, Overlap>>()
@@ -245,8 +246,8 @@ export type HandlerConfig<R extends AnyRouter> = {
 	/** Add a Server-Timing header from the request timing. Default: true */
 	serverTiming?: boolean
 	/**
-	 * Compress JSON responses and batch event streams (brotli or gzip, as the
-	 * client accepts), flushing after every batch result. Other event streams
+	 * Compress JSON responses and batches (brotli or gzip, as the client
+	 * accepts), flushing a streamed batch after every result. Event streams
 	 * are left alone. Default: true
 	 */
 	compress?: boolean
@@ -378,11 +379,6 @@ export function prefixMatcher(prefix: Path): (path: string) => boolean {
 	return (path) => path === base || path.startsWith(baseWithSlash)
 }
 
-/** Whether `path` is `prefix` or below it, as oRPC's handlers match. */
-export function matchesPrefix(path: string, prefix: Path): boolean {
-	return prefixMatcher(prefix)(path)
-}
-
 const MOUNT_REQUEST = Symbol('orpc-fn.mountRequest')
 type MountRequest = {
 	started: number
@@ -393,8 +389,7 @@ type MountRequest = {
 	correlationId?: string
 	/** Set when the body exceeded `maxBodySize` (see {@link bodyLimitPlugin}). */
 	bodyTooLarge?: boolean
-	/** Set when a JSON body is guaranteed below `MIN_COMPRESS_BYTES`. */
-	skipCompression?: boolean
+	node?: NodeResponse
 	/** The procedure matched before the body was read, for a per-procedure limit. */
 	bodyLimitFor?: BodyLimitRequest
 }
@@ -403,11 +398,6 @@ const mountRequestOf = (context: Context): MountRequest | undefined =>
 	(context as Record<symbol, unknown>)[MOUNT_REQUEST] as
 		| MountRequest
 		| undefined
-
-/** Whether `mountPlugin` already proved this response is too small to compress. */
-export function shouldSkipCompression(context: Context): boolean {
-	return mountRequestOf(context)?.skipCompression === true
-}
 
 /**
  * Builds the context for one request: the base context, the app's factory
@@ -419,7 +409,10 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 	request: Arg,
 	rawHeaders: Headers,
 	queueMs: number | undefined,
-	remoteAddress?: string
+	node?: {
+		remoteAddress: string | undefined
+		response: NodeResponse
+	}
 ): Promise<InferRouterInitialContext<R> | Response> {
 	const timing: RequestTiming = {}
 	if (queueMs !== undefined) timing.queue_ms = Math.round(queueMs * 100) / 100
@@ -433,11 +426,11 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 		calls: 0,
 		running: newOverlap()
 	}
-	const mountRequest: MountRequest = {
-		started,
-		timing,
-		headers,
-		...(remoteAddress !== undefined ? { remoteAddress } : {})
+	const mountRequest: MountRequest = { started, timing, headers }
+	if (node) {
+		if (node.remoteAddress !== undefined)
+			mountRequest.remoteAddress = node.remoteAddress
+		mountRequest.node = node.response
 	}
 	if (!options.context) {
 		return {
@@ -481,7 +474,7 @@ function isStreamedBatch<T extends Context>(
 	const mode = request.headers['orpc-batch']
 	return (
 		(Array.isArray(mode) ? mode.at(-1) : mode) === 'streaming' &&
-		(response.body instanceof ReadableStream || isEventIterator(response.body))
+		response.body instanceof ReadableStream
 	)
 }
 
@@ -492,6 +485,9 @@ function formatFirstResult(firstMs: number, queueMs: number | undefined) {
 		? first
 		: `${first}, queue;dur=${queueMs.toFixed(2)}`
 }
+
+const flattenHeader = (value: string | string[] | undefined) =>
+	typeof value === 'object' ? value.join(', ') : value
 
 function exposeHeader(
 	existing: string | string[] | undefined,
@@ -505,13 +501,16 @@ function exposeHeader(
 }
 
 /**
- * Adds Server-Timing to the final response, and for SSE disables proxy
+ * Adds Server-Timing to the final response, for SSE disables proxy
  * buffering so keep-alive comments reach the edge (empty `:` lines are
- * otherwise easy for nginx/Fastly to hold until an idle kill). It works on
- * oRPC's standard response, before any runtime writes it.
+ * otherwise easy for nginx/Fastly to hold until an idle kill), and
+ * compresses it. It works on oRPC's standard response, before any runtime
+ * writes it, so both runtimes and every handler (RPC, OpenAPI, the docs)
+ * share it.
  */
 function mountPlugin<T extends Context>(
 	serverTiming: boolean,
+	compress: boolean,
 	statusMap: Record<string, number> | undefined
 ): Plugin<T> {
 	return {
@@ -527,59 +526,46 @@ function mountPlugin<T extends Context>(
 				if (!result.matched) return result
 
 				const request = mountRequestOf(interceptor.context)
-				const response = request?.bodyTooLarge
+				let response = request?.bodyTooLarge
 					? bodyTooLargeResponse(result.response, statusMap)
 					: result.response
 				const isSse = isEventIterator(response.body)
-				if (
-					request &&
-					!isSse &&
-					response.body !== undefined &&
-					!(response.body instanceof ReadableStream) &&
-					!(response.body instanceof Blob) &&
-					!(response.body instanceof FormData) &&
-					!(response.body instanceof URLSearchParams) &&
-					fitsUnderBytes(response.body, MIN_COMPRESS_BYTES - 1)
-				) {
-					request.skipCompression = true
-				}
-				const addTiming = serverTiming && request !== undefined
-				if (!addTiming && !isSse) {
-					return response === result.response
-						? result
-						: { matched: true, response }
-				}
-
-				const headers = { ...response.headers }
-				if (addTiming) {
-					const invocation = (interceptor.context as Record<symbol, unknown>)[
-						REQUEST_TIMING
-					] as InvocationTiming | undefined
-					const elapsed = performance.now() - request.started
-					if (isStreamedBatch(interceptor, response)) {
-						// Its calls are still running: only what is already final.
-						headers['server-timing'] = formatFirstResult(
-							elapsed,
-							request.timing.queue_ms
+				if ((serverTiming && request) || isSse) {
+					const headers = { ...response.headers }
+					if (serverTiming && request) {
+						const invocation = (interceptor.context as Record<symbol, unknown>)[
+							REQUEST_TIMING
+						] as InvocationTiming | undefined
+						const elapsed = performance.now() - request.started
+						headers['server-timing'] = isStreamedBatch(interceptor, response)
+							? // Its calls are still running: only what is already final.
+								formatFirstResult(elapsed, request.timing.queue_ms)
+							: invocation === undefined
+								? formatServerTiming(elapsed, request.timing)
+								: `${formatServerTiming(elapsed, request.timing)}, handler;dur=${invocation.procedureMs.toFixed(2)}`
+						headers['access-control-expose-headers'] = exposeHeader(
+							headers['access-control-expose-headers'],
+							'Server-Timing'
 						)
-					} else {
-						const baseTiming = formatServerTiming(elapsed, request.timing)
-						headers['server-timing'] =
-							invocation !== undefined
-								? `${baseTiming}, handler;dur=${invocation.procedureMs.toFixed(2)}`
-								: baseTiming
 					}
-					headers['access-control-expose-headers'] = exposeHeader(
-						headers['access-control-expose-headers'],
-						'Server-Timing'
-					)
-				}
-				if (isSse) {
-					headers['cache-control'] = 'no-cache'
-					headers['x-accel-buffering'] = 'no'
+					if (isSse) {
+						headers['cache-control'] = 'no-cache'
+						headers['x-accel-buffering'] = 'no'
+					}
+					response = { ...response, headers }
 				}
 
-				return { matched: true, response: { ...response, headers } }
+				const encoding =
+					compress && !isSse && interceptor.request.method !== 'HEAD'
+						? negotiateEncoding(
+								flattenHeader(interceptor.request.headers['accept-encoding'])
+							)
+						: undefined
+				if (encoding)
+					response = await compressResponse(response, encoding, request?.node)
+				return response === result.response
+					? result
+					: { matched: true, response }
 			}
 			return {
 				...options,
@@ -727,24 +713,64 @@ export type HandlerOptions<T extends Context> = {
 	errorResponseBodyEncoder?: (error: AnyORPCError) => unknown
 }
 
-/** A runtime's oRPC handler classes, as factories. */
+type HandlerClass<R extends AnyRouter, H> = new (
+	router: R,
+	options: Omit<HandlerOptions<InferRouterInitialContext<R>>, 'eventStream'> & {
+		filter?: ProcedureFilter
+		toFetchResponse?: { eventStream: HandlerOptions<Context>['eventStream'] }
+		sendStandardResponse?: {
+			eventStream: HandlerOptions<Context>['eventStream']
+		}
+	}
+) => H
+
+/** A runtime's oRPC handler classes and the option their writer reads. */
 export type HandlerRuntime<R extends AnyRouter, H> = {
-	rpc: (router: R, options: HandlerOptions<InferRouterInitialContext<R>>) => H
+	writer: 'toFetchResponse' | 'sendStandardResponse'
+	rpc: HandlerClass<R, H>
 	/** Loads `@orpc/openapi/<runtime>` on the first OpenAPI request. */
-	openapi: () => Promise<
-		(
-			router: R,
-			options: HandlerOptions<InferRouterInitialContext<R>> & {
-				filter: ProcedureFilter
-			}
-		) => H
-	>
+	openapi: () => Promise<HandlerClass<R, H>>
 }
 
 export type Mount<H> = {
 	prefix: Path
 	matches: (path: string) => boolean
 	handler: () => H | Promise<H>
+}
+
+/** Throws for a standalone handler a spread left with nothing to serve. */
+export function assertMountTarget(
+	options: { rpcPrefix?: Path; openapi?: unknown },
+	adapter: string
+): void {
+	if (!options.rpcPrefix && !options.openapi)
+		throw new TypeError(`orpc-fn: ${adapter} needs rpcPrefix or openapi`)
+}
+
+/**
+ * Runs the mounts under `path` in order, all of `mounts` when `path` is
+ * undefined, until one answers: the context is built once, before the
+ * first. Resolves to its answer, the context factory's `Response`, or
+ * undefined when none matched.
+ */
+export async function dispatch<H, C, T>(
+	mounts: readonly Mount<H>[],
+	path: string | undefined,
+	createContext: () => Promise<C | Response>,
+	run: (handler: H, prefix: Path, context: C) => Promise<T | undefined>
+): Promise<T | Response | undefined> {
+	const first =
+		path === undefined ? 0 : mounts.findIndex((mount) => mount.matches(path))
+	if (first === -1 || first === mounts.length) return undefined
+	const context = await createContext()
+	if (context instanceof Response) return context
+	for (let i = first; i < mounts.length; i++) {
+		const mount = mounts[i]!
+		if (i > first && path !== undefined && !mount.matches(path)) continue
+		const result = await run(await mount.handler(), mount.prefix, context)
+		if (result !== undefined) return result
+	}
+	return undefined
 }
 
 /**
@@ -760,6 +786,7 @@ export function createMounts<R extends AnyRouter, H>(
 		batch = true,
 		maxBodySize,
 		serverTiming = true,
+		compress = true,
 		sseKeepAlive = true
 	} = options
 	type T = InferRouterInitialContext<R>
@@ -800,17 +827,23 @@ export function createMounts<R extends AnyRouter, H>(
 	})
 
 	const statusMap = options.errorStatusMap
-	const isExpectedError =
-		options.isExpectedError ??
-		((error: unknown) => isExpectedWithStatusMap(error, statusMap))
+	const isExpectedError = (error: unknown) => {
+		if (options.isExpectedError)
+			try {
+				return options.isExpectedError(error)
+			} catch {
+				// A broken rule still reports what the default calls unexpected.
+			}
+		return isExpectedWithStatusMap(error, statusMap)
+	}
 	const report = (
 		error: unknown,
 		{ request }: { request: { url: string; method: string } }
 	) => {
+		if (isExpectedError(error)) return
 		try {
-			if (isExpectedError(error)) return
 			options.onError?.(error, {
-				url: new URL(request.url, 'http://localhost').pathname,
+				url: pathnameOf(request.url),
 				method: request.method
 			})
 		} catch {
@@ -825,7 +858,7 @@ export function createMounts<R extends AnyRouter, H>(
 	): HandlerOptions<T> => {
 		const plugins: Plugin<T>[] = [
 			...extra,
-			mountPlugin<T>(serverTiming, statusMap)
+			mountPlugin<T>(serverTiming, compress, statusMap)
 		]
 		if (!extra.some((plugin) => plugin.name === '~response-headers'))
 			plugins.push(new ResponseHeadersHandlerPlugin<T>())
@@ -875,15 +908,28 @@ export function createMounts<R extends AnyRouter, H>(
 			...(statusMap
 				? { errorStatusMap: { ...COMMON_ERROR_STATUSES, ...statusMap } }
 				: {}),
-			// Keep-alive under proxy idle timers (~30s); oRPC 2's default is 15s too.
+			// oRPC's default keep-alive, every 15s, stays under proxy idle timers (~30s).
 			eventStream: {
 				keepAlive:
-					sseKeepAlive === false
-						? false
-						: { interval: sseKeepAlive === true ? 15_000 : sseKeepAlive }
+					typeof sseKeepAlive === 'number'
+						? { interval: sseKeepAlive }
+						: sseKeepAlive
 			}
 		}
 	}
+
+	const create = (
+		Handler: HandlerClass<R, H>,
+		{ eventStream, ...handlerOptions }: HandlerOptions<T>,
+		filter?: ProcedureFilter
+	): H =>
+		new Handler(router, {
+			...handlerOptions,
+			...(filter ? { filter } : {}),
+			...(runtime.writer === 'toFetchResponse'
+				? { toFetchResponse: { eventStream } }
+				: { sendStandardResponse: { eventStream } })
+		})
 
 	const mounts: Mount<H>[] = []
 	if (options.rpcPrefix) {
@@ -894,7 +940,7 @@ export function createMounts<R extends AnyRouter, H>(
 					maxSize: batch === true ? 25 : batch.maxSize
 				})
 			)
-		const handler = runtime.rpc(router, handlerOptions('rpc', extra))
+		const handler = create(runtime.rpc, handlerOptions('rpc', extra))
 		mounts.push({
 			prefix: options.rpcPrefix,
 			matches: prefixMatcher(options.rpcPrefix),
@@ -913,7 +959,8 @@ export function createMounts<R extends AnyRouter, H>(
 					openapi,
 					pages,
 					handlerOptions('openapi', openapi.plugins),
-					runtime.openapi
+					async (options, filter) =>
+						create(await runtime.openapi(), options, filter)
 				).catch((error) => {
 					// A missing peer fails this request; the next one tries again.
 					loading = undefined
@@ -974,20 +1021,21 @@ async function createOpenApiHandler<R extends AnyRouter, H>(
 	openapi: OpenApiMountOptions<R>,
 	pages: readonly ResolvedPage[],
 	options: HandlerOptions<InferRouterInitialContext<R>>,
-	loadHandler: HandlerRuntime<R, H>['openapi']
+	createHandler: (
+		options: HandlerOptions<InferRouterInitialContext<R>>,
+		filter: ProcedureFilter
+	) => Promise<H>
 ): Promise<H> {
 	const [
 		{ SmartCoercionHandlerPlugin },
 		{ OpenAPIReferenceHandlerPlugin },
 		{ ZodToJsonSchemaConverter },
-		{ generateOpenApiDocument },
-		createHandler
+		{ generateOpenApiDocument }
 	] = await Promise.all([
 		import('@orpc/json-schema'),
 		import('@orpc/openapi/plugins'),
 		import('@orpc/zod'),
-		import('../openapi.js'),
-		loadHandler()
+		import('../openapi.js')
 	])
 	if (openapi.smartCoercion) {
 		options.plugins.push(
@@ -1034,14 +1082,14 @@ async function createOpenApiHandler<R extends AnyRouter, H>(
 		)
 	}
 	const encode = openapi.errorResponseBodyEncoder
-	return createHandler(router, {
-		...options,
-		...(encode
+	return createHandler(
+		encode
 			? {
+					...options,
 					errorResponseBodyEncoder: (error: AnyORPCError) =>
 						encode(error, errorStatusOf(error, options.errorStatusMap))
 				}
-			: {}),
-		filter: (procedure, path) => openapi.filter(procedure, path)
-	})
+			: options,
+		(procedure, path) => openapi.filter(procedure, path)
+	)
 }

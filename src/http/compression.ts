@@ -2,11 +2,11 @@ import { promisify } from 'node:util'
 import zlib from 'node:zlib'
 import { BATCH_CONTENT_TYPE } from '@orpc/server/plugins'
 
-/** Response encodings the mount adapters produce. */
-export type Encoding = 'br' | 'gzip'
+/** Response encodings the mount produces. */
+type Encoding = 'br' | 'gzip'
 
 /** Smaller JSON bodies are sent as they are: the encoding overhead outweighs the gain. */
-export const MIN_COMPRESS_BYTES = 512
+const MIN_COMPRESS_BYTES = 512
 
 // Below 16 KB, sync zlib takes ~30-150 us, faster than libuv threadpool dispatch
 // and avoids threadpool starvation under load. Larger bodies stay async so they
@@ -23,6 +23,7 @@ const BROTLI_STREAM_QUALITY = 2
 const BROTLI_STREAM_LGWIN = 16
 const MAX_ENCODING_CACHE = 128
 const encodingCache = new Map<string, Encoding | undefined>()
+const textEncoder = new TextEncoder()
 
 const brotliOptions = (byteLength: number) => ({
 	params: {
@@ -76,27 +77,214 @@ export function negotiateEncoding(
 	return resolved
 }
 
+type StandardHeaders = Record<string, string | string[] | undefined>
+type StandardResponse = {
+	status: number
+	headers: StandardHeaders
+	body?: unknown
+}
+
+const flatten = (value: string | string[] | undefined): string | undefined =>
+	typeof value === 'object' ? value.join(', ') : value
+
 /**
  * JSON, and the framed batch oRPC answers a streaming batch with (one frame
  * per result, `application/vnd.orpc.batch`). Event streams are live: they
  * stay open and carry little.
  */
-export function compressionKind(
+function compressionKind(
+	contentType: string | undefined,
 	header: (name: string) => string | undefined,
-	status?: number
-): 'batch-stream' | 'json' | undefined {
-	if (status === 206 || header('content-range')) return undefined
-	if (header('content-encoding')) return undefined
+	status: number
+): 'batch' | 'json' | undefined {
+	if (!contentType || status === 206 || header('content-range')) return
+	if (header('content-encoding')) return
 	const cacheControl = header('cache-control')
-	if (cacheControl && NO_TRANSFORM.test(cacheControl)) return undefined
-	const type = header('content-type')
-	if (!type) return undefined
-	if (type.startsWith(BATCH_CONTENT_TYPE)) return 'batch-stream'
-	return type.startsWith('application/json') ? 'json' : undefined
+	if (cacheControl && NO_TRANSFORM.test(cacheControl)) return
+	if (contentType.startsWith(BATCH_CONTENT_TYPE)) return 'batch'
+	return contentType.startsWith('application/json') ? 'json' : undefined
+}
+
+/**
+ * The Node response a request is written to. oRPC's Node writer streams a
+ * `Blob` body (`Readable.fromWeb(...).pipe(res)`), about 60 µs more per
+ * response than `res.end(bytes)`, so a compressed JSON body goes out in one.
+ */
+export type NodeResponse = {
+	/** A header set on `res` before oRPC ran (Express middleware). */
+	header(name: string): string | undefined
+	/** Makes oRPC's `res.end(json)` send `bytes`; returns the body to give oRPC. */
+	endWith(bytes: Uint8Array): unknown
+}
+
+/**
+ * oRPC's standard response with its body compressed, for both runtimes:
+ * JSON values and JSON files of at least `MIN_COMPRESS_BYTES`, and batches
+ * (a stream is flushed after every result). Anything else, or a response
+ * that is already encoded, partial or `no-transform`, comes back as it is.
+ */
+export function compressResponse<T extends StandardResponse>(
+	response: T,
+	encoding: Encoding,
+	node?: NodeResponse
+): T | Promise<T> {
+	const { body, headers, status } = response
+	if (body === undefined) return response
+	const header = (name: string) => flatten(headers[name]) ?? node?.header(name)
+	const encoded = (extra: StandardHeaders): StandardHeaders => {
+		const result: StandardHeaders = {
+			...headers,
+			...extra,
+			'content-encoding': encoding,
+			'accept-ranges': []
+		}
+		const vary = varyWithAcceptEncoding(header('vary'))
+		if (vary) result.vary = vary
+		const weakEtag = weakenEtag(header('etag'))
+		if (weakEtag) result.etag = weakEtag
+		return result
+	}
+
+	if (body instanceof ReadableStream) {
+		if (!compressionKind(flatten(headers['content-type']), header, status))
+			return response
+		return {
+			...response,
+			body: compressWebStream(body, encoding),
+			headers: encoded({ 'content-length': [] })
+		}
+	}
+
+	if (body instanceof Blob) {
+		const kind = compressionKind(
+			flatten(headers['content-type']) ?? body.type,
+			header,
+			status
+		)
+		if (!kind || (kind === 'json' && body.size < MIN_COMPRESS_BYTES))
+			return response
+		// The runtime sets its length, type and disposition, as for the original.
+		return body.arrayBuffer().then(async (raw) => {
+			const bytes = (await compressBytes(
+				encoding,
+				new Uint8Array(raw)
+			)) as Uint8Array<ArrayBuffer>
+			const options = { type: body.type }
+			return {
+				...response,
+				body:
+					body instanceof File
+						? new File([bytes], body.name, options)
+						: new Blob([bytes], options),
+				headers: encoded({})
+			}
+		})
+	}
+
+	if (
+		body instanceof FormData ||
+		body instanceof URLSearchParams ||
+		typeof (body as { [Symbol.asyncIterator]?: unknown })[
+			Symbol.asyncIterator
+		] === 'function'
+	)
+		return response
+	const contentType = flatten(headers['content-type']) ?? 'application/json'
+	if (
+		compressionKind(contentType, header, status) !== 'json' ||
+		// Most answers are small: skip them before stringifying.
+		fitsUnderBytes(body, MIN_COMPRESS_BYTES - 1)
+	)
+		return response
+	const raw = textEncoder.encode(JSON.stringify(body))
+	if (raw.byteLength < MIN_COMPRESS_BYTES) return response
+	const toResponse = (bytes: Uint8Array): T => ({
+		...response,
+		body: node
+			? node.endWith(bytes)
+			: new Blob([bytes as Uint8Array<ArrayBuffer>]),
+		// Bytes, not a file: no disposition, no body hint.
+		headers: encoded({
+			'content-type': contentType,
+			'content-disposition': headers['content-disposition'] ?? [],
+			'standard-server': []
+		})
+	})
+	const compressed = compressBytes(encoding, raw)
+	return compressed instanceof Promise
+		? compressed.then(toResponse)
+		: toResponse(compressed)
+}
+
+/** Pipes a Web ReadableStream through a coalesced-flush zlib compressor. */
+function compressWebStream(
+	source: ReadableStream<Uint8Array>,
+	encoding: Encoding
+): ReadableStream<Uint8Array> {
+	const {
+		stream: compressor,
+		flushSoon,
+		markEnded
+	} = createCoalescedCompressor(encoding)
+	const reader = source.getReader()
+	let closed = false
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			compressor.on('data', (chunk: Buffer) => {
+				if (!closed) controller.enqueue(chunk)
+			})
+			compressor.once('end', () => {
+				if (!closed) {
+					closed = true
+					controller.close()
+				}
+			})
+			compressor.once('error', (error) => {
+				if (!closed) {
+					closed = true
+					controller.error(error)
+				}
+			})
+			;(async () => {
+				try {
+					while (!closed) {
+						const { done, value } = await reader.read()
+						if (done) {
+							markEnded()
+							compressor.end()
+							break
+						}
+						const ok = compressor.write(value)
+						flushSoon()
+						if (!ok && !closed) {
+							await new Promise<void>((resolve) => {
+								const resume = () => {
+									compressor.off('drain', resume)
+									compressor.off('close', resume)
+									resolve()
+								}
+								compressor.once('drain', resume)
+								compressor.once('close', resume)
+							})
+						}
+					}
+				} catch (error) {
+					markEnded()
+					compressor.destroy(error as Error)
+				}
+			})()
+		},
+		cancel(reason) {
+			closed = true
+			markEnded()
+			compressor.destroy()
+			return reader.cancel(reason)
+		}
+	})
 }
 
 /** Compresses a whole body at once. */
-export function compressBytes(
+function compressBytes(
 	encoding: Encoding,
 	bytes: Uint8Array
 ): Uint8Array | Promise<Uint8Array> {
@@ -119,7 +307,7 @@ export function compressBytes(
  * Fast calls arriving ahead of slow ones flush on the next tick, while a
  * burst resolving together collapses into a single native flush (or end).
  */
-export function createCoalescedCompressor(encoding: Encoding): {
+function createCoalescedCompressor(encoding: Encoding): {
 	stream: zlib.Gzip | zlib.BrotliCompress
 	flushSoon: () => void
 	markEnded: () => void
@@ -250,16 +438,14 @@ export function hasHeaderToken(header: string, lowerToken: string): boolean {
 }
 
 /** `vary` with `accept-encoding` added, or undefined when it already covers it. */
-export function varyWithAcceptEncoding(
-	vary: string | undefined
-): string | undefined {
+function varyWithAcceptEncoding(vary: string | undefined): string | undefined {
 	if (!vary) return 'accept-encoding'
 	if (hasHeaderToken(vary, 'accept-encoding')) return undefined
 	return `${vary}, accept-encoding`
 }
 
 /** Strong ETags identify uncompressed bytes; compressing weakens them (RFC 9110). */
-export function weakenEtag(etag: string | undefined): string | undefined {
+function weakenEtag(etag: string | undefined): string | undefined {
 	if (!etag || etag.startsWith('W/')) return undefined
 	return `W/${etag}`
 }
