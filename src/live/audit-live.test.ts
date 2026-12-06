@@ -14,7 +14,7 @@ import { memoryTransport } from './memory.js'
 type Ctx = { userId?: string; state?: { allowed: boolean }; orgId?: string }
 const base = os.$context<Ctx>()
 
-describe('live query, pub/sub, and stream auditing (Slice 4)', () => {
+describe('live query, pub/sub, and stream auditing', () => {
 	test('fnLive audits snapshots, inherits/overrides audit onto subscribe, isolates reruns, blocks closed open failures, skips early close, and audits mid-stream revocations', async () => {
 		const events: AuditEvent[] = []
 		const warnings: string[] = []

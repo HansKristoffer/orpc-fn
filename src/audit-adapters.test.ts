@@ -29,7 +29,7 @@ import { procedureCommands } from './procedure-cli.js'
 type Ctx = { headers?: Headers; userId?: string }
 const base = os.$context<Ctx>()
 
-describe('adapter channel attribution (Slice 5)', () => {
+describe('adapter channel attribution', () => {
 	test('Hono, Fetch, and Node adapters emit rpc/openapi channels, request metadata, Node remoteAddress, and shared batch correlationId', async () => {
 		const events: AuditEvent[] = []
 		const rawRequests: Array<AuditRawRequest | undefined> = []
@@ -309,8 +309,8 @@ describe('adapter channel attribution (Slice 5)', () => {
 		])
 	})
 
-	test('non-audit factories skip adapter context copying and lazy UUID allocation', async () => {
-		let receivedSameRef = false
+	test('adapters attach no audit metadata to contexts on non-audit factories', async () => {
+		let sawAuditMeta = true
 		const sharedContext: Ctx = { userId: 'u-plain' }
 
 		const { fn, createRouter } = createFn({
@@ -324,7 +324,7 @@ describe('adapter channel attribution (Slice 5)', () => {
 			meta: { cli: true },
 			input: z.object({}),
 			handler: ({ context }) => {
-				receivedSameRef = !(AUDIT_CALL_META in context)
+				sawAuditMeta = AUDIT_CALL_META in context
 				return { ok: true }
 			}
 		})
@@ -334,8 +334,9 @@ describe('adapter channel attribution (Slice 5)', () => {
 		const reqCtx = new RequestContext()
 		reqCtx.set('orpcContext', sharedContext)
 		await mastraTool.execute!({}, { requestContext: reqCtx } as never)
-		expect(receivedSameRef).toBe(true)
+		expect(sawAuditMeta).toBe(false)
 
+		sawAuditMeta = true
 		const cli = defineCli({
 			name: 'plain',
 			context: () => sharedContext,
@@ -346,6 +347,6 @@ describe('adapter channel attribution (Slice 5)', () => {
 			stderr: { write: () => {} },
 			env: {}
 		})
-		expect(receivedSameRef).toBe(true)
+		expect(sawAuditMeta).toBe(false)
 	})
 })

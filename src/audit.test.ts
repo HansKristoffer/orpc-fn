@@ -55,7 +55,7 @@ function makeFakeOtel(traceId: string, spanId: string): OtelApiLike {
 	}
 }
 
-describe('opt-in audit logging (Slice 1)', () => {
+describe('opt-in audit logging', () => {
 	test('throws at route definition when route sets audit without createFn({ audit })', () => {
 		const { fn } = createFn({
 			procedures: { public: base },
@@ -549,6 +549,50 @@ describe('opt-in audit logging (Slice 1)', () => {
 			'audit store unavailable'
 		)
 		expect(closedErrors).toEqual(['sink'])
+
+		// Closed mode rejects with the failing stage's own error and writes nothing.
+		const stageWrites: AuditEvent[] = []
+		const stagePhases: AuditErrorPhase[] = []
+		let failing: 'resolve' | 'redact' | 'beforeEmit' = 'resolve'
+		const stageFactory = createFn({
+			procedures: { public: base },
+			default: 'public',
+			logger: () => quiet,
+			audit: {
+				onFailure: 'closed',
+				sink: (batch) => {
+					stageWrites.push(...batch)
+				},
+				onError: (_err, { phase }) => {
+					stagePhases.push(phase)
+				},
+				resolveActor: async () => {
+					if (failing === 'resolve') throw new Error('resolve failed')
+					return { id: 'u1', type: 'user' }
+				},
+				redact: (v) => {
+					if (failing === 'redact') throw new Error('redact failed')
+					return v
+				},
+				beforeEmit: async (event) => {
+					if (failing === 'beforeEmit') throw new Error('beforeEmit failed')
+					return event
+				}
+			}
+		})
+		const stageRoute = stageFactory.fn({
+			name: 'stage.op',
+			audit: { metadata: { a: 1 } },
+			handler: () => 'ok'
+		})
+		for (const stage of ['resolve', 'redact', 'beforeEmit'] as const) {
+			failing = stage
+			await expect(
+				call(stageRoute, undefined, { context: {} })
+			).rejects.toThrow(`${stage} failed`)
+		}
+		expect(stagePhases).toEqual(['resolve', 'redact', 'beforeEmit'])
+		expect(stageWrites).toEqual([])
 
 		// 3. Shutdown drains already-admitted in-flight calls, calls close() even if flush() throws,
 		//    and enforces post-shutdown policy for open vs closed routes.
