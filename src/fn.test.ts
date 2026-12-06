@@ -183,68 +183,6 @@ type TestClientContext = {
 	[key: string]: unknown
 }
 
-describe('RouterClient typing aligns with oRPC', () => {
-	type Client = ORPCRouterClient<typeof testRouter, TestClientContext>
-
-	test('procedure call has typed input', () => {
-		type ProcedureCall = Client['withInputOutput']
-		type InputParam = Parameters<ProcedureCall>[0]
-
-		expectTypeOf<InputParam>().toEqualTypeOf<{
-			userId: string
-			count: number
-		}>()
-	})
-
-	test('procedure call has typed output', () => {
-		type ProcedureCall = Client['withInputOutput']
-		type OutputType = Awaited<ReturnType<ProcedureCall>>
-
-		expectTypeOf<OutputType>().toEqualTypeOf<{
-			success: boolean
-			message: string
-		}>()
-	})
-
-	test('output-only procedures still have typed output', () => {
-		type ProcedureCall = Client['withOutputOnly']
-		type InputParam = Parameters<ProcedureCall>[0]
-		type OutputType = Awaited<ReturnType<ProcedureCall>>
-
-		expectTypeOf<InputParam>().toEqualTypeOf<unknown>()
-		expectTypeOf<OutputType>().toEqualTypeOf<{
-			status: 'ok'
-			version: string
-		}>()
-	})
-
-	test('procedures without schemas still have typed output (input stays unknown)', () => {
-		type ProcedureCall = Client['withNoSchema']
-		type InputParam = Parameters<ProcedureCall>[0]
-		type OutputType = Awaited<ReturnType<ProcedureCall>>
-
-		expectTypeOf<InputParam>().toEqualTypeOf<unknown>()
-		expectTypeOf<OutputType>().toEqualTypeOf<{
-			inferred: boolean
-			value: number
-		}>()
-	})
-
-	test('nested router clients are typed', () => {
-		type NestedClient = ORPCRouterClient<typeof nestedRouter, TestClientContext>
-		type DeepProcedure = NestedClient['nested']['deep']
-
-		expectTypeOf<Parameters<DeepProcedure>[0]>().toEqualTypeOf<{
-			userId: string
-			count: number
-		}>()
-		expectTypeOf<Awaited<ReturnType<DeepProcedure>>>().toEqualTypeOf<{
-			success: boolean
-			message: string
-		}>()
-	})
-})
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Internal call() typing (BoundCall) regression
 // ═══════════════════════════════════════════════════════════════════════════

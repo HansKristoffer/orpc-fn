@@ -36,6 +36,11 @@ describe('isExpectedClientError', () => {
 		expect(isExpectedClientError(undefined)).toBe(false)
 		expect(isExpectedClientError('nope')).toBe(false)
 	})
+
+	test('ignores prototype property names', () => {
+		expect(isExpectedClientError(new ORPCError('toString'))).toBe(true)
+		expect(isExpectedClientError(new ORPCError('constructor'))).toBe(true)
+	})
 })
 
 describe('errorStatusOf', () => {
