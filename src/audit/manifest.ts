@@ -1,11 +1,6 @@
-import {
-	type AnyProcedure,
-	type AnyRouter,
-	walkProcedureContractsAsync,
-	walkProcedureContractsSync
-} from '@orpc/server'
-import { isProcedure } from '../compatibility.js'
+import type { AnyProcedure, AnyRouter } from '@orpc/server'
 import { readFnMeta } from '../meta.js'
+import { walkProceduresAsync, walkResolvedProcedures } from '../router.js'
 import type { AuditFailureMode } from './types.js'
 
 export type AuditManifestEntry = {
@@ -95,14 +90,11 @@ export function createAuditManifest(
 	router: AnyRouter
 ): readonly AuditManifestEntry[] {
 	const entries: AuditManifestEntry[] = []
-	const unresolved = walkProcedureContractsSync(router, (entry, path) => {
-		if (isProcedure(entry)) entries.push(toManifestEntry(entry, path))
-	})
-	if (unresolved.length) {
-		throw new TypeError(
-			'orpc-fn: lazy routers require createAuditManifestAsync'
-		)
-	}
+	walkResolvedProcedures(
+		router,
+		(procedure, path) => entries.push(toManifestEntry(procedure, path)),
+		'orpc-fn: lazy routers require createAuditManifestAsync'
+	)
 	return sortEntries(entries)
 }
 
@@ -111,9 +103,9 @@ export async function createAuditManifestAsync(
 	router: AnyRouter
 ): Promise<readonly AuditManifestEntry[]> {
 	const entries: AuditManifestEntry[] = []
-	await walkProcedureContractsAsync(router, (entry, path) => {
-		if (isProcedure(entry)) entries.push(toManifestEntry(entry, path))
-	})
+	await walkProceduresAsync(router, (procedure, path) =>
+		entries.push(toManifestEntry(procedure, path))
+	)
 	return sortEntries(entries)
 }
 

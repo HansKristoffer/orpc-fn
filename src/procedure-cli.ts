@@ -1,8 +1,7 @@
-import {
-	type AnyProcedure,
-	type AnyRouter,
-	type InferRouterInitialContext,
-	walkProcedureContractsSync
+import type {
+	AnyProcedure,
+	AnyRouter,
+	InferRouterInitialContext
 } from '@orpc/server'
 import {
 	CliError,
@@ -11,13 +10,10 @@ import {
 	defineCommand
 } from 'hanzio/cli'
 import { z } from 'zod/v4'
-import {
-	isProcedure,
-	procedureDefinition,
-	soleSchema
-} from './compatibility.js'
+import { procedureDefinition, soleSchema } from './compatibility.js'
 import { isExpectedClientError } from './expected-client-error.js'
 import { type FnMeta, readFnMeta } from './meta.js'
+import { walkResolvedProcedures } from './router.js'
 import { callProcedure, formatExpectedError } from './tool-errors.js'
 import type { MaybePromise } from './types.js'
 
@@ -57,40 +53,38 @@ export function procedureCommands<C = unknown, R extends AnyRouter = AnyRouter>(
 ): CommandGroup<C> {
 	const filter = options.filter ?? optedIn
 	const commands: Record<string, Command<C> | CommandGroup<C>> = {}
-	const unresolved = walkProcedureContractsSync(router, (procedure, path) => {
-		if (!isProcedure(procedure)) return
-		const meta = readFnMeta(procedure)
-		if (!filter(meta)) return
-		const segments = path.map(kebab)
-		let target = commands
-		for (let i = 0; i < segments.length - 1; i++) {
-			const segment = segments[i]!
-			const existing = target[segment]
-			if (existing === undefined) {
-				const group: Record<string, Command<C> | CommandGroup<C>> = {}
-				target[segment] = group
-				target = group
-			} else if (!('run' in existing)) {
-				target = existing as Record<string, Command<C> | CommandGroup<C>>
-			} else {
+	walkResolvedProcedures(
+		router,
+		(procedure, path) => {
+			const meta = readFnMeta(procedure)
+			if (!filter(meta)) return
+			const segments = path.map(kebab)
+			let target = commands
+			for (let i = 0; i < segments.length - 1; i++) {
+				const segment = segments[i]!
+				const existing = target[segment]
+				if (existing === undefined) {
+					const group: Record<string, Command<C> | CommandGroup<C>> = {}
+					target[segment] = group
+					target = group
+				} else if (!('run' in existing)) {
+					target = existing as Record<string, Command<C> | CommandGroup<C>>
+				} else {
+					throw new TypeError(
+						`orpc-fn: CLI command name collision at "${segments.slice(0, i + 1).join(' ')}"`
+					)
+				}
+			}
+			const leaf = segments[segments.length - 1]!
+			if (leaf in target) {
 				throw new TypeError(
-					`orpc-fn: CLI command name collision at "${segments.slice(0, i + 1).join(' ')}"`
+					`orpc-fn: CLI command name collision at "${segments.join(' ')}"`
 				)
 			}
-		}
-		const leaf = segments[segments.length - 1]!
-		if (leaf in target) {
-			throw new TypeError(
-				`orpc-fn: CLI command name collision at "${segments.join(' ')}"`
-			)
-		}
-		target[leaf] = toCommand(procedure, meta, options)
-	})
-	if (unresolved.length) {
-		throw new TypeError(
-			'orpc-fn: resolve lazy routers with unlazyRouter before building CLI commands'
-		)
-	}
+			target[leaf] = toCommand(procedure, meta, options)
+		},
+		'orpc-fn: resolve lazy routers with unlazyRouter before building CLI commands'
+	)
 	return commands
 }
 

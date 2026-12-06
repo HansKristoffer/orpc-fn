@@ -1,10 +1,6 @@
 import type { AnyProcedureContract } from '@orpc/contract'
-import {
-	type AnyProcedure,
-	type AnyRouter,
-	walkProcedureContractsSync
-} from '@orpc/server'
-import { isProcedure, openapiRoute } from './compatibility.js'
+import type { AnyProcedure, AnyRouter } from '@orpc/server'
+import { openapiRoute } from './compatibility.js'
 import {
 	procedureInputSchema,
 	rawInputSchema,
@@ -20,6 +16,7 @@ import {
 	readFnMeta,
 	toToolName
 } from './meta.js'
+import { walkResolvedProcedures } from './router.js'
 
 export { allOf, anyOf, hasTag, hasTags, not, toToolName }
 export { rawInputSchema as toolInputSchema }
@@ -83,43 +80,44 @@ export function listTools(
 		throw new TypeError("orpc-fn: streams must be 'skip' or 'throw'")
 	const tools: McpTool[] = []
 	const names = new Map<string, AnyProcedure>()
-	const unresolved = walkProcedureContractsSync(router, (procedure, path) => {
-		if (!isProcedure(procedure) || (filter && !filter(procedure, path))) return
-		const meta = readFnMeta(procedure)
-		if (meta.stream) {
-			if (streams === 'skip') return
-			throw new TypeError(
-				`orpc-fn: streaming procedure ${meta.name ?? path.join('.')} cannot be an MCP tool`
-			)
-		}
-		const name =
-			options.name?.(procedure, path) ?? toToolName(meta.name ?? path.join('.'))
-		const previous = names.get(name)
-		if (previous === procedure) return
-		if (previous)
-			throw new TypeError(
-				`orpc-fn: MCP tool name collision: ${name}; provide a name override`
-			)
-		names.set(name, procedure)
-		const inputSchema = procedureInputSchema(
-			procedure,
-			`MCP tool ${name}`,
-			options
-		)
-		const description = meta.description || undefined
-		tools.push({
-			name,
-			procedure,
-			config: {
-				...(description === undefined ? {} : { description }),
-				...(inputSchema ? { inputSchema } : {}),
-				annotations: { readOnlyHint: readOnly(procedure, path) }
+	walkResolvedProcedures(
+		router,
+		(procedure, path) => {
+			if (filter && !filter(procedure, path)) return
+			const meta = readFnMeta(procedure)
+			if (meta.stream) {
+				if (streams === 'skip') return
+				throw new TypeError(
+					`orpc-fn: streaming procedure ${meta.name ?? path.join('.')} cannot be an MCP tool`
+				)
 			}
-		})
-	})
-	if (unresolved.length)
-		throw new TypeError(
-			'orpc-fn: resolve lazy routers with unlazyRouter before listing MCP tools'
-		)
+			const name =
+				options.name?.(procedure, path) ??
+				toToolName(meta.name ?? path.join('.'))
+			const previous = names.get(name)
+			if (previous === procedure) return
+			if (previous)
+				throw new TypeError(
+					`orpc-fn: MCP tool name collision: ${name}; provide a name override`
+				)
+			names.set(name, procedure)
+			const inputSchema = procedureInputSchema(
+				procedure,
+				`MCP tool ${name}`,
+				options
+			)
+			const description = meta.description || undefined
+			tools.push({
+				name,
+				procedure,
+				config: {
+					...(description === undefined ? {} : { description }),
+					...(inputSchema ? { inputSchema } : {}),
+					annotations: { readOnlyHint: readOnly(procedure, path) }
+				}
+			})
+		},
+		'orpc-fn: resolve lazy routers with unlazyRouter before listing MCP tools'
+	)
 	return tools
 }

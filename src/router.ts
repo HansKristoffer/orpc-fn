@@ -39,14 +39,21 @@ export function walkProcedures(
 	router: AnyRouter | RouterContract,
 	callback: ProcedureCallback
 ): void {
-	const unresolved = walkProcedureContractsSync(
+	walkResolvedProcedures(
 		router,
-		proceduresOnly(callback)
+		callback,
+		'orpc-fn: resolve lazy routers with unlazyRouter before walkProcedures'
 	)
-	if (unresolved.length)
-		throw new TypeError(
-			'orpc-fn: resolve lazy routers with unlazyRouter before walkProcedures'
-		)
+}
+
+/** @internal `walkProcedures` that throws `lazyMessage` on an unresolved lazy router. */
+export function walkResolvedProcedures(
+	router: AnyRouter | RouterContract,
+	callback: ProcedureCallback,
+	lazyMessage: string
+): void {
+	if (walkProcedureContractsSync(router, proceduresOnly(callback)).length)
+		throw new TypeError(lazyMessage)
 }
 
 /** @internal `walkProcedures` that resolves lazy routers first. */
