@@ -868,6 +868,31 @@ describe('expected errors in logs and spans', () => {
 		expect(isExpectedClientError(error)).toBe(true)
 		expect(isExpectedClientError(new DomainError('other'))).toBe(false)
 	})
+
+	test('an error that breaks classification still reaches the caller, with or without otel', async () => {
+		const { lines, logger, fakeOtel } = capture()
+		const hostile = {
+			get name(): string {
+				throw new Error('name getter broke')
+			}
+		}
+		for (const otelApi of [undefined, fakeOtel]) {
+			const { fn } = createFn({
+				procedures: { public: os },
+				default: 'public',
+				logger,
+				otel: otelApi
+			})
+			const route = fn({
+				name: 'doc.hostile',
+				handler: () => {
+					throw hostile
+				}
+			})
+			expect(await call(route, undefined).catch((error) => error)).toBe(hostile)
+		}
+		expect(lines.map(([level]) => level)).toEqual(['error', 'error'])
+	})
 })
 
 describe('route policy and guard metadata', () => {
