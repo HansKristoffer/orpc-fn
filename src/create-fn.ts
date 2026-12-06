@@ -6,11 +6,7 @@ import type {
 	ORPCErrorConstructorMap
 } from '@orpc/contract'
 import { type AnyProcedure, ORPCError, os } from '@orpc/server'
-import {
-	AUDIT_CALL_META,
-	type AuditCallMeta,
-	markAuditEnabled
-} from './audit/bridge.js'
+import { AUDIT_CALL_META, type AuditCallMeta } from './audit/bridge.js'
 import {
 	type AuditInvocationHandle,
 	createAuditRuntime,
@@ -727,7 +723,8 @@ export function createFn<
 			stream,
 			guards: staticGuards,
 			dynamicGuards,
-			...(routeAudit.stored !== undefined ? { audit: routeAudit.stored } : {})
+			...(routeAudit.stored !== undefined ? { audit: routeAudit.stored } : {}),
+			...(hasAudit ? { auditEnabled: true as const } : {})
 		}
 		builder = builder.meta(
 			openapiMetaPlugin({ operationId: name, ...route }),
@@ -1035,7 +1032,6 @@ export function createFn<
 				.router({ route: built }).route
 		)
 		if (runGuards) guardRunners.set(decorated, runGuards)
-		if (hasAudit) markAuditEnabled(decorated)
 		return decorated
 	}
 

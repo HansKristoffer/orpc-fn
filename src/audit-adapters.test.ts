@@ -19,7 +19,8 @@ import {
 	type AuditEvent,
 	type AuditRawRequest,
 	createFn,
-	defineMeta
+	defineMeta,
+	withFnMeta
 } from './index.js'
 import { createMastraTool } from './mastra.js'
 import { registerMcpTools as registerSdkMcpTools } from './mcp/sdk.js'
@@ -202,6 +203,39 @@ describe('adapter channel attribution', () => {
 				server.close((err) => (err ? reject(err) : resolve()))
 			)
 		}
+	})
+
+	test('routes keep their channel inside routers oRPC rebuilds', async () => {
+		const events: AuditEvent[] = []
+		const { fn } = createFn({
+			procedures: { public: base },
+			default: 'public',
+			logger: () => quiet,
+			audit: {
+				sink: (batch) => {
+					events.push(...batch)
+				},
+				onError: () => {},
+				resolveActor: () => undefined
+			}
+		})
+		const ping = fn({ name: 'ping', audit: true, handler: () => 'pong' })
+		const router = os
+			.use(({ next }) => next())
+			.router({
+				ping: withFnMeta(ping, {})
+			})
+		const handler = createFetchHandler({ router, rpcPrefix: '/rpc' })
+		const client: RouterClient<typeof router> = createORPCClient(
+			createRpcLink({
+				origin: 'http://localhost',
+				url: '/rpc',
+				batch: false,
+				fetch: (input, init) => handler(new Request(input, init))
+			})
+		)
+		await client.ping()
+		expect(events.map((event) => event.channel)).toEqual(['rpc'])
 	})
 
 	test('MCP, Mastra, CLI, and createCall attribute channels without mutating shared context objects', async () => {

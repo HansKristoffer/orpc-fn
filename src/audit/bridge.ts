@@ -1,3 +1,4 @@
+import { readStoredFnMeta } from '../compatibility.js'
 import type { AuditChannel, AuditRawRequest } from './types.js'
 
 /** Internal bridge symbol carrying entry adapter channel & request metadata. */
@@ -10,16 +11,15 @@ export type AuditCallMeta = {
 	request?: AuditRawRequest
 }
 
-const auditEnabledProcedures = new WeakSet<object>()
-
-/** @internal Marks a procedure whose factory configured `createFn({ audit })`. */
-export function markAuditEnabled(procedure: object): void {
-	auditEnabledProcedures.add(procedure)
-}
-
-/** @internal Whether a procedure's factory configured `createFn({ audit })`. */
+/**
+ * @internal Whether a procedure's factory configured `createFn({ audit })`.
+ * Read from the route's stored meta, which survives routers oRPC rebuilds.
+ */
 export function isAuditEnabled(procedure: object): boolean {
-	return auditEnabledProcedures.has(procedure)
+	return (
+		(readStoredFnMeta(procedure) as { auditEnabled?: true } | undefined)
+			?.auditEnabled === true
+	)
 }
 
 /**
