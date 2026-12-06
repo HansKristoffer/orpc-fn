@@ -1,14 +1,20 @@
 // Type tests run against the packed package (NodeNext and Bundler resolution).
 import type { InferToolInput, InferToolOutput } from '@mastra/core/tools'
 import * as otel from '@opentelemetry/api'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { McpServer as McpServerV2 } from '@modelcontextprotocol/server'
 import {
+	eventIterator,
 	type InferRouterInputs,
 	type InferRouterOutputs,
 	ORPCError,
-	os
+	os,
+	type RouterClient
 } from '@orpc/server'
 import {
 	createFn,
+	createStreamManifest,
+	defineMeta,
 	errorStatusOf,
 	type Fn,
 	type FnBrand,
@@ -30,6 +36,8 @@ import {
 } from 'orpc-fn/live'
 import { createMastraTool } from 'orpc-fn/mastra'
 import { allOf, anyOf, hasTag, hasTags, listTools, not } from 'orpc-fn/mcp'
+import { registerMcpTools } from 'orpc-fn/mcp/sdk'
+import { registerMcpTools as registerMcpToolsV2 } from 'orpc-fn/mcp/server'
 import { CLIENT_REQUEST_HEADERS, mountOrpc } from 'orpc-fn/hono'
 import { generateOpenApiDocument } from 'orpc-fn/openapi'
 import type { OpenAPIV3_1 } from '@orpc/openapi'
@@ -58,7 +66,6 @@ import type { QueryKey } from '@tanstack/vue-query'
 import * as vue from 'orpc-fn/vue'
 import * as react from 'orpc-fn/react'
 import { createORPCClient } from '@orpc/client'
-import type { RouterClient } from '@orpc/server'
 import { ioredisTransport } from 'orpc-fn/live/ioredis'
 import { bunRedisTransport } from 'orpc-fn/live/redis-bun'
 import { memoryTransport } from 'orpc-fn/live/memory'
@@ -87,7 +94,7 @@ const { fn, fnLive, createPubSub, readMeta } = createFn({
 	procedures: { public: base, protected: authed },
 	default: 'protected',
 	tags: ['internal', 'external'],
-	meta: {} as { readOnly?: boolean; risk?: 'low' | 'high' },
+	meta: defineMeta<{ readOnly?: boolean; risk?: 'low' | 'high' }>(),
 	otel,
 	logger: (_scope, span) => {
 		// The logger factory receives the real OpenTelemetry span type.
@@ -781,7 +788,7 @@ createFn({
 	procedures: { public: os },
 	default: 'public',
 	// Namespaced metadata may use native option names.
-	meta: {} as { path?: string }
+	meta: defineMeta<{ path?: string }>()
 })
 
 // ── Extras ──────────────────────────────────────────────────────────────────
@@ -817,12 +824,6 @@ explicit.fn({
 explicit.fn({ name: 'missingProcedure', handler: () => 1 })
 
 // Adoption contracts: no assertions at the common route/handler boundary.
-import { eventIterator } from '@orpc/server'
-import { defineMeta, createStreamManifest } from 'orpc-fn'
-import { registerMcpTools } from 'orpc-fn/mcp/sdk'
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { registerMcpTools as registerMcpToolsV2 } from 'orpc-fn/mcp/server'
-import { McpServer as McpServerV2 } from '@modelcontextprotocol/server'
 const native = fn({
 	name: 'nativeIterator',
 	output: eventIterator(z.number()),
@@ -1339,7 +1340,7 @@ export type ExplicitQueryTypes = [
 	Assert<Equal<ExplicitHooks[1]['data']['value'], JsonDelivery | undefined>>
 ]
 
-// ── Audit type contracts (Slices 1 & 3) ─────────────────────────────────────
+// ── Audit type contracts ────────────────────────────────────────────────────
 const auditBase = os.$context<{ user?: { id: string }; headers?: Headers }>()
 const auditAuthed = auditBase.use(({ context, next }) => {
 	if (!context.user) throw new Error('unauth')
@@ -1348,17 +1349,17 @@ const auditAuthed = auditBase.use(({ context, next }) => {
 
 // Without `createFn({ audit })`: `extras: () => ({ audit })` stays valid and
 // route `audit` option is rejected.
-const legacyAuditExtraFactory = createFn({
+const appAuditExtraFactory = createFn({
 	procedures: { public: auditBase },
 	default: 'public',
 	extras: () => ({ audit: { log: (msg: string) => msg } })
 })
-export const legacyAuditExtraRoute = legacyAuditExtraFactory.fn({
-	name: 'legacy.auditExtra',
+export const appAuditExtraRoute = appAuditExtraFactory.fn({
+	name: 'appAuditExtra.read',
 	handler: ({ audit }) => audit.log('ok')
 })
-export const disallowAuditWithoutFactoryConfig = legacyAuditExtraFactory.fn({
-	name: 'legacy.disallowAudit',
+export const disallowAuditWithoutFactoryConfig = appAuditExtraFactory.fn({
+	name: 'appAuditExtra.auditOption',
 	// @ts-expect-error audit option is disallowed when createFn({ audit }) is omitted
 	audit: true,
 	handler: () => 'ok'

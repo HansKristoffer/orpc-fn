@@ -1,7 +1,7 @@
 // Shared test setup: an app-shaped createFn with public/protected/support
 // procedures, a dummy guard pair, extras and typed meta.
 import { ORPCError, os } from '@orpc/server'
-import { createFn, type FnLogger } from '../src/index.js'
+import { createFn, defineMeta, type FnLogger } from '../src/index.js'
 import { memoryTransport } from '../src/live/memory.js'
 
 export type User = {
@@ -77,7 +77,11 @@ export const {
 	},
 	default: 'protected',
 	tags: ['internal', 'external', 'mcp-support', 'mcp-readonly'],
-	meta: {} as { readOnly?: boolean; automationSafe?: boolean; cli?: boolean },
+	meta: defineMeta<{
+		readOnly?: boolean
+		automationSafe?: boolean
+		cli?: boolean
+	}>(),
 	extras: ({ context }) => ({
 		db: { query: (sql: string) => sql },
 		t: context.user

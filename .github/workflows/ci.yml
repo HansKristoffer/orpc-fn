@@ -4,6 +4,9 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  # Monthly, so peer and TypeScript releases surface without a PR.
+  schedule:
+    - cron: '0 8 1 * *'
   workflow_dispatch:
 
 permissions:
@@ -11,7 +14,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -43,6 +46,9 @@ jobs:
       REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v4
+        with:
+          # HEAD^1 is the PR's base (or, on main, the previous commit).
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -50,12 +56,12 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
-      # Adoption examples import the package's public exports from dist.
-      - run: bun run build
-      - run: bun run lint
+      - run: bun run check
       - run: bun test
       - run: bun run test:client-bundle
       - run: bun run test:types-performance
+        env:
+          TYPES_PERF_BASE_REF: HEAD^1
       - run: bun run attw
       - run: bun run publint
       - run: bun run test:consumers
@@ -73,11 +79,18 @@ jobs:
       matrix:
         node: [20, 22, 24, 26]
         peers: [minimum, latest]
+        # The floor without skipLibCheck (README: TypeScript 5.7+), and the
+        # newest TypeScript on the newest Node; otherwise the repo's own.
+        # 5.4.5 with skipLibCheck is test:consumers:next-pages.
+        include:
+          - peers: minimum
+            typescript: 5.7.3
+          - peers: latest
+            node: 26
+            typescript: latest
     env:
       PEER_PROFILE: ${{ matrix.peers }}
-      # The floor without skipLibCheck (README: TypeScript 5.7+); otherwise the
-      # repo's own TypeScript. 5.4.5 with skipLibCheck is test:consumers:next-pages.
-      TYPESCRIPT_VERSION: ${{ matrix.peers == 'minimum' && '5.7.3' || '' }}
+      TYPESCRIPT_VERSION: ${{ matrix.typescript }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
