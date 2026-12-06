@@ -68,7 +68,10 @@ async function checkNextPages() {
 	console.log('Packed consumer passed (next-pages, TypeScript 5.4.5)')
 }
 
-/** Fails on the errors `tsc` reports in files under `prefix`, `skipLibCheck` off. */
+/**
+ * Fails on the errors `tsc` reports in files under `prefix`, `skipLibCheck`
+ * off, and on errors in no file (a missing file or a bad option).
+ */
 async function failOnErrorsIn(project: string, prefix: string, what: string) {
 	const strict = Bun.spawn(
 		[...tsc, '-p', project, '--skipLibCheck', 'false', '--pretty', 'false'],
@@ -76,7 +79,9 @@ async function failOnErrorsIn(project: string, prefix: string, what: string) {
 	)
 	const output = await new Response(strict.stdout).text()
 	await strict.exited
-	const errors = output.split('\n').filter((line) => line.startsWith(prefix))
+	const errors = output
+		.split('\n')
+		.filter((line) => line.startsWith(prefix) || line.startsWith('error TS'))
 	if (errors.length) throw new Error(`${what}:\n${errors.join('\n')}`)
 }
 
@@ -166,18 +171,6 @@ const install = (packages: string[]) =>
 		'--legacy-peer-deps',
 		...packages
 	])
-const node = process.env.NODE_VERSION
-	? [
-			'npm',
-			'exec',
-			'--yes',
-			'--package',
-			`node@${process.env.NODE_VERSION}`,
-			'--',
-			'node'
-		]
-	: ['node']
-
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 const tarball = `${pkg.name}-${pkg.version}.tgz`
 const profile = process.env.PEER_PROFILE ?? 'locked'
@@ -225,19 +218,19 @@ async function checkPeers() {
 	// Root and live entries need only the required peers.
 	await install([tarball, ...versions(required)])
 	await cp(join(root, 'tests/consumers/smoke.mjs'), join(fixture, 'smoke.mjs'))
-	await run([...node, 'smoke.mjs'])
+	await run(['node', 'smoke.mjs'])
 	// The fetch and node mount adapters need no optional peer either.
 	await cp(
 		join(root, 'tests/consumers/http-smoke.mjs'),
 		join(fixture, 'http-smoke.mjs')
 	)
-	await run([...node, 'http-smoke.mjs'])
+	await run(['node', 'http-smoke.mjs'])
 	// `orpc-fn/audit` and the `orpc-fn` CLI bin need only the required peers.
 	await cp(
 		join(root, 'tests/consumers/cli-smoke.mjs'),
 		join(fixture, 'cli-smoke.mjs')
 	)
-	await run([...node, 'cli-smoke.mjs'])
+	await run(['node', 'cli-smoke.mjs'])
 
 	// Adapters and types with every optional peer installed. @orpc/zod 2
 	// converts with zod >= 4.5; core routes accept older zod (checked above).
@@ -253,7 +246,7 @@ async function checkPeers() {
 		'@types/react@19',
 		`typescript@${process.env.TYPESCRIPT_VERSION || rootTypeScript}`
 	])
-	await run([...node, 'smoke.mjs'], fixture, { WITH_OPTIONAL_PEERS: '1' })
+	await run(['node', 'smoke.mjs'], fixture, { WITH_OPTIONAL_PEERS: '1' })
 	await cp(join(root, 'tests/consumers/types.ts'), join(fixture, 'types.ts'))
 	await cp(join(root, 'examples/adoption'), join(fixture, 'examples'), {
 		recursive: true,
@@ -263,7 +256,7 @@ async function checkPeers() {
 		join(root, 'tests/consumers/mcp-smoke.mjs'),
 		join(fixture, 'mcp-smoke.mjs')
 	)
-	await run([...node, 'mcp-smoke.mjs'])
+	await run(['node', 'mcp-smoke.mjs'])
 	for (const resolution of ['NodeNext', 'Bundler']) {
 		await writeFile(
 			join(fixture, 'tsconfig.json'),
@@ -285,37 +278,41 @@ async function checkPeers() {
 		)
 		await run([...tsc, '-p', 'tsconfig.json'])
 	}
-	// Our own declarations must compile without skipLibCheck.
-	await writeFile(
-		join(fixture, 'tsconfig.json'),
-		JSON.stringify({
-			compilerOptions: {
-				target: 'ES2022',
-				module: 'NodeNext',
-				moduleResolution: 'NodeNext',
-				strict: true,
-				exactOptionalPropertyTypes: true,
-				noEmit: true,
-				types: []
-			},
-			files: [
-				'node_modules/orpc-fn/dist/index.d.ts',
-				'node_modules/orpc-fn/dist/audit/index.d.ts',
-				'node_modules/orpc-fn/dist/fetch.d.ts',
-				'node_modules/orpc-fn/dist/live/index.d.ts',
-				'node_modules/orpc-fn/dist/live/memory.d.ts',
-				'node_modules/orpc-fn/dist/live/redis-bun.d.ts',
-				'node_modules/orpc-fn/dist/live/ioredis.d.ts'
-			]
-		})
-	)
-	await run([...tsc, '-p', 'tsconfig.json'])
+	// Every entry's declarations must compile without skipLibCheck (errors in
+	// third-party declarations are not ours) and without ambient types, except
+	// where the entry is for Node and its consumers have @types/node.
+	const needsNodeTypes = new Set(['./node'])
+	for (const nodeTypes of [false, true]) {
+		const exports: Record<string, { types: string }> = pkg.exports
+		await writeFile(
+			join(fixture, 'tsconfig.json'),
+			JSON.stringify({
+				compilerOptions: {
+					target: 'ES2022',
+					module: 'NodeNext',
+					moduleResolution: 'NodeNext',
+					strict: true,
+					exactOptionalPropertyTypes: true,
+					noEmit: true,
+					types: nodeTypes ? ['node'] : []
+				},
+				files: Object.entries(exports)
+					.filter(([subpath]) => needsNodeTypes.has(subpath) === nodeTypes)
+					.map(([, entry]) => join('node_modules/orpc-fn', entry.types))
+			})
+		)
+		await failOnErrorsIn(
+			'tsconfig.json',
+			'node_modules/orpc-fn/',
+			"orpc-fn's declarations do not compile without skipLibCheck"
+		)
+	}
 	// zod 3.25 (the bridge release shipping `zod/v4`) satisfies the peer range:
 	// v3 schemas in core routes, `zod/v4` schemas for live, and the adapters.
 	await install([`zod@${profile === 'minimum' ? '3.25.3' : '3.25.76'}`])
-	await run([...node, 'smoke.mjs'])
-	await run([...node, 'http-smoke.mjs'])
-	await run([...node, 'cli-smoke.mjs'])
+	await run(['node', 'smoke.mjs'])
+	await run(['node', 'http-smoke.mjs'])
+	await run(['node', 'cli-smoke.mjs'])
 	const checkBundler = async (file: string) => {
 		await cp(join(root, 'tests/consumers', file), join(fixture, file))
 		await writeFile(
