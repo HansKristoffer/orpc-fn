@@ -1,45 +1,15 @@
 import type { AnyRouter } from '@orpc/server'
 import { createFetchCore } from './http/fetch.js'
 import {
-	type BaseContext,
+	assertMountTarget,
 	type ContextFactory,
-	formatServerTiming,
-	type MaxBodySize,
 	type MountOptions,
 	type MountTarget,
 	markArrival,
-	msSinceArrival,
-	normalizeExpoOrigin,
-	type OpenApiMountOptions,
-	type RequestTiming,
-	timed
+	msSinceArrival
 } from './http/mount.js'
-import {
-	allOf,
-	anyOf,
-	hasTag,
-	hasTags,
-	not,
-	type ProcedureFilter
-} from './meta.js'
-import { CLIENT_REQUEST_HEADERS } from './request-headers.js'
 
-export {
-	allOf,
-	anyOf,
-	type BaseContext,
-	CLIENT_REQUEST_HEADERS,
-	formatServerTiming,
-	hasTag,
-	hasTags,
-	type MaxBodySize,
-	not,
-	normalizeExpoOrigin,
-	type OpenApiMountOptions,
-	type ProcedureFilter,
-	type RequestTiming,
-	timed
-}
+export * from './http/exports.js'
 
 /** Builds the router's context from the `Request`; return a `Response` (e.g. 401) to answer instead. */
 export type FetchContextFactory<R extends AnyRouter> = ContextFactory<
@@ -83,10 +53,7 @@ export const msSinceRequestArrival: (request: Request) => number | undefined =
 export function createFetchHandler<R extends AnyRouter>(
 	options: FetchHandlerOptions<R>
 ): FetchHandler {
-	if (!options.rpcPrefix && !options.openapi)
-		throw new TypeError(
-			'orpc-fn: createFetchHandler needs rpcPrefix or openapi'
-		)
+	assertMountTarget(options, 'createFetchHandler')
 	const core = createFetchCore(options)
 	return async (request) =>
 		(await core.handle(request, request)) ??

@@ -713,24 +713,64 @@ export type HandlerOptions<T extends Context> = {
 	errorResponseBodyEncoder?: (error: AnyORPCError) => unknown
 }
 
-/** A runtime's oRPC handler classes, as factories. */
+type HandlerClass<R extends AnyRouter, H> = new (
+	router: R,
+	options: Omit<HandlerOptions<InferRouterInitialContext<R>>, 'eventStream'> & {
+		filter?: ProcedureFilter
+		toFetchResponse?: { eventStream: HandlerOptions<Context>['eventStream'] }
+		sendStandardResponse?: {
+			eventStream: HandlerOptions<Context>['eventStream']
+		}
+	}
+) => H
+
+/** A runtime's oRPC handler classes and the option their writer reads. */
 export type HandlerRuntime<R extends AnyRouter, H> = {
-	rpc: (router: R, options: HandlerOptions<InferRouterInitialContext<R>>) => H
+	writer: 'toFetchResponse' | 'sendStandardResponse'
+	rpc: HandlerClass<R, H>
 	/** Loads `@orpc/openapi/<runtime>` on the first OpenAPI request. */
-	openapi: () => Promise<
-		(
-			router: R,
-			options: HandlerOptions<InferRouterInitialContext<R>> & {
-				filter: ProcedureFilter
-			}
-		) => H
-	>
+	openapi: () => Promise<HandlerClass<R, H>>
 }
 
 export type Mount<H> = {
 	prefix: Path
 	matches: (path: string) => boolean
 	handler: () => H | Promise<H>
+}
+
+/** Throws for a standalone handler a spread left with nothing to serve. */
+export function assertMountTarget(
+	options: { rpcPrefix?: Path; openapi?: unknown },
+	adapter: string
+): void {
+	if (!options.rpcPrefix && !options.openapi)
+		throw new TypeError(`orpc-fn: ${adapter} needs rpcPrefix or openapi`)
+}
+
+/**
+ * Runs the mounts under `path` in order, all of `mounts` when `path` is
+ * undefined, until one answers: the context is built once, before the
+ * first. Resolves to its answer, the context factory's `Response`, or
+ * undefined when none matched.
+ */
+export async function dispatch<H, C, T>(
+	mounts: readonly Mount<H>[],
+	path: string | undefined,
+	createContext: () => Promise<C | Response>,
+	run: (handler: H, prefix: Path, context: C) => Promise<T | undefined>
+): Promise<T | Response | undefined> {
+	const first =
+		path === undefined ? 0 : mounts.findIndex((mount) => mount.matches(path))
+	if (first === -1 || first === mounts.length) return undefined
+	const context = await createContext()
+	if (context instanceof Response) return context
+	for (let i = first; i < mounts.length; i++) {
+		const mount = mounts[i]!
+		if (i > first && path !== undefined && !mount.matches(path)) continue
+		const result = await run(await mount.handler(), mount.prefix, context)
+		if (result !== undefined) return result
+	}
+	return undefined
 }
 
 /**
@@ -878,6 +918,19 @@ export function createMounts<R extends AnyRouter, H>(
 		}
 	}
 
+	const create = (
+		Handler: HandlerClass<R, H>,
+		{ eventStream, ...handlerOptions }: HandlerOptions<T>,
+		filter?: ProcedureFilter
+	): H =>
+		new Handler(router, {
+			...handlerOptions,
+			...(filter ? { filter } : {}),
+			...(runtime.writer === 'toFetchResponse'
+				? { toFetchResponse: { eventStream } }
+				: { sendStandardResponse: { eventStream } })
+		})
+
 	const mounts: Mount<H>[] = []
 	if (options.rpcPrefix) {
 		const extra: Plugin<T>[] = [...(options.plugins ?? [])]
@@ -887,7 +940,7 @@ export function createMounts<R extends AnyRouter, H>(
 					maxSize: batch === true ? 25 : batch.maxSize
 				})
 			)
-		const handler = runtime.rpc(router, handlerOptions('rpc', extra))
+		const handler = create(runtime.rpc, handlerOptions('rpc', extra))
 		mounts.push({
 			prefix: options.rpcPrefix,
 			matches: prefixMatcher(options.rpcPrefix),
@@ -906,7 +959,8 @@ export function createMounts<R extends AnyRouter, H>(
 					openapi,
 					pages,
 					handlerOptions('openapi', openapi.plugins),
-					runtime.openapi
+					async (options, filter) =>
+						create(await runtime.openapi(), options, filter)
 				).catch((error) => {
 					// A missing peer fails this request; the next one tries again.
 					loading = undefined
@@ -967,20 +1021,21 @@ async function createOpenApiHandler<R extends AnyRouter, H>(
 	openapi: OpenApiMountOptions<R>,
 	pages: readonly ResolvedPage[],
 	options: HandlerOptions<InferRouterInitialContext<R>>,
-	loadHandler: HandlerRuntime<R, H>['openapi']
+	createHandler: (
+		options: HandlerOptions<InferRouterInitialContext<R>>,
+		filter: ProcedureFilter
+	) => Promise<H>
 ): Promise<H> {
 	const [
 		{ SmartCoercionHandlerPlugin },
 		{ OpenAPIReferenceHandlerPlugin },
 		{ ZodToJsonSchemaConverter },
-		{ generateOpenApiDocument },
-		createHandler
+		{ generateOpenApiDocument }
 	] = await Promise.all([
 		import('@orpc/json-schema'),
 		import('@orpc/openapi/plugins'),
 		import('@orpc/zod'),
-		import('../openapi.js'),
-		loadHandler()
+		import('../openapi.js')
 	])
 	if (openapi.smartCoercion) {
 		options.plugins.push(
@@ -1027,14 +1082,14 @@ async function createOpenApiHandler<R extends AnyRouter, H>(
 		)
 	}
 	const encode = openapi.errorResponseBodyEncoder
-	return createHandler(router, {
-		...options,
-		...(encode
+	return createHandler(
+		encode
 			? {
+					...options,
 					errorResponseBodyEncoder: (error: AnyORPCError) =>
 						encode(error, errorStatusOf(error, options.errorStatusMap))
 				}
-			: {}),
-		filter: (procedure, path) => openapi.filter(procedure, path)
-	})
+			: options,
+		(procedure, path) => openapi.filter(procedure, path)
+	)
 }
