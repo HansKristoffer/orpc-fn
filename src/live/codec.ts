@@ -83,6 +83,16 @@ function serializeFast(value: unknown, depth: number): unknown {
 }
 
 /**
+ * Runs `serializeFast` from the root. Unless it returns `FALLBACK`, `walkMeta`
+ * then holds the value's `Date` entries (null for none) until the next call.
+ */
+function serializeRoot(value: unknown): unknown {
+	walkPath.length = 0
+	walkMeta = null
+	return serializeFast(value, 0)
+}
+
+/**
  * Wire format for pub/sub payloads: oRPC's own JSON serializer, so values
  * plain JSON loses (`Date`, `Map`, `Set`, `BigInt`, `URL`, `undefined`) arrive
  * intact. Payloads without the envelope are read as plain JSON, so a
@@ -97,66 +107,33 @@ export function encodePayload(
 	value: unknown,
 	id: string = nextMessageId()
 ): string {
-	walkPath.length = 0
-	walkMeta = null
-	let fast: unknown
-	let meta: LegacyMeta[] | null = null
-	try {
-		fast = serializeFast(value, 0)
-		meta = walkMeta
-	} finally {
-		walkPath.length = 0
-		walkMeta = null
-	}
+	const fast = serializeRoot(value)
 	if (fast !== FALLBACK) {
 		return JSON.stringify({
 			[MARKER]: 2,
 			id,
 			json: fast,
-			meta: meta ?? EMPTY_META
+			meta: walkMeta ?? EMPTY_META
 		})
 	}
-	const serialized = rpcJson.serializeJson(value)
-	if (serialized.maps?.length || serialized.blobs?.length)
+	const { json, meta = EMPTY_META, maps, blobs } = rpcJson.serializeJson(value)
+	if (maps?.length || blobs?.length)
 		throw new TypeError('orpc-fn: pub/sub events cannot contain files or blobs')
-	const rpcMeta = serialized.meta
-	if (!rpcMeta || rpcMeta.length === 0) {
-		return JSON.stringify({
-			[MARKER]: 2,
-			id,
-			json: serialized.json,
-			meta: EMPTY_META
-		})
-	}
-	const legacy = toLegacyMeta(rpcMeta)
-	return legacy
-		? JSON.stringify({ [MARKER]: 2, id, json: serialized.json, meta: legacy })
-		: JSON.stringify({ [MARKER]: 3, id, json: serialized.json, meta: rpcMeta })
+	const legacy = toLegacyMeta(meta)
+	return JSON.stringify(
+		legacy
+			? { [MARKER]: 2, id, json, meta: legacy }
+			: { [MARKER]: 3, id, json, meta }
+	)
 }
 
 /** A comparable serialization of a snapshot; undefined when it holds files. */
 export function snapshotKey(value: unknown): string | undefined {
-	walkPath.length = 0
-	walkMeta = null
-	let fast: unknown
-	let meta: LegacyMeta[] | null = null
-	try {
-		fast = serializeFast(value, 0)
-		meta = walkMeta
-	} finally {
-		walkPath.length = 0
-		walkMeta = null
-	}
-	if (fast !== FALLBACK) {
-		return JSON.stringify([fast, meta ?? EMPTY_META])
-	}
+	const fast = serializeRoot(value)
+	if (fast !== FALLBACK) return JSON.stringify([fast, walkMeta ?? EMPTY_META])
 	const serialized = rpcJson.serializeJson(value)
 	if (serialized.maps?.length || serialized.blobs?.length) return undefined
 	return JSON.stringify([serialized.json, serialized.meta ?? EMPTY_META])
-}
-
-export function decodePayload(payload: string): unknown {
-	return decodeMessage(payload).value
 }
 
 /** IDs distinguish replay/live overlap; legacy payloads remain readable. */

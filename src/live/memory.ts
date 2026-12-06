@@ -1,4 +1,4 @@
-import { decodePayload } from './codec.js'
+import { decodeMessage } from './codec.js'
 import type { PubSubTransport, PubSubTransportStats } from './transport.js'
 
 /** One message the memory transport carried, decoded. */
@@ -121,7 +121,7 @@ export function memoryTransport(
 				if (channel === undefined || entry.channel === channel) {
 					out.push({
 						channel: entry.channel,
-						event: decodePayload(entry.payload)
+						event: decodeMessage(entry.payload).value
 					})
 				}
 			}

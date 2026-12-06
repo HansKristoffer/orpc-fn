@@ -5,26 +5,19 @@ import { RPCJsonSerializer, type RPCJsonSerializationMeta } from '@orpc/client'
  * under oRPC 1 (pub/sub backlogs, persisted query caches) is still read, and
  * pub/sub keeps writing numbers where it can (see `live/codec.ts`).
  */
-const LEGACY_CODES: Record<string, number> = {
-	bigint: 0,
-	date: 1,
-	nan: 2,
-	undefined: 3,
-	url: 4,
-	regexp: 5,
-	set: 6,
-	map: 7
-}
-const LEGACY_TYPES: Record<number, string> = {
-	0: 'bigint',
-	1: 'date',
-	2: 'nan',
-	3: 'undefined',
-	4: 'url',
-	5: 'regexp',
-	6: 'set',
-	7: 'map'
-}
+const LEGACY_TYPES: readonly string[] = [
+	'bigint',
+	'date',
+	'nan',
+	'undefined',
+	'url',
+	'regexp',
+	'set',
+	'map'
+]
+const LEGACY_CODES: Record<string, number> = Object.fromEntries(
+	LEGACY_TYPES.map((type, code) => [type, code])
+)
 
 export type LegacyMeta = [code: number, ...path: (string | number)[]]
 
