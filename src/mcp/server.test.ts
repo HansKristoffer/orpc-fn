@@ -24,27 +24,12 @@ async function connect(server: Pick<Server, 'connect' | 'close'>) {
 	return client
 }
 
-test('MCP SDK v2 lists, validates, coerces, executes and cancels tools', async () => {
+// The full tool behaviour runs against SDK v1 in sdk.test.ts; both share createToolHandlers.
+test('MCP SDK v2 registration through McpServer.server lists, calls and cancels tools', async () => {
 	const { fn } = createFn({
-		procedures: { public: os.$context<{ user: string }>() },
+		procedures: { public: os },
 		default: 'public',
 		logger: () => quiet
-	})
-	const route = fn({
-		name: 'dates.get',
-		method: 'GET',
-		input: z.object({ due: z.date(), n: z.string().transform(Number) }),
-		handler: ({ input, context }) => ({
-			year: input.due.getUTCFullYear(),
-			n: input.n,
-			user: context.user
-		})
-	})
-	const deny = fn({
-		name: 'deny',
-		handler: () => {
-			throw new ORPCError('FORBIDDEN')
-		}
 	})
 	let started: (() => void) | undefined
 	const waiting = new Promise<void>((resolve) => {
@@ -54,6 +39,7 @@ test('MCP SDK v2 lists, validates, coerces, executes and cancels tools', async (
 	const cancelled = new Promise<void>((resolve) => {
 		abortObserved = resolve
 	})
+	const ping = fn({ name: 'ping', handler: () => 'pong' })
 	const wait = fn({
 		name: 'wait',
 		handler: ({ signal }) =>
@@ -65,40 +51,24 @@ test('MCP SDK v2 lists, validates, coerces, executes and cancels tools', async (
 				})
 			})
 	})
-	const server = new Server(
+	const mcp = new McpServer(
 		{ name: 'test', version: '1' },
 		{ capabilities: { tools: {} } }
 	)
-	expect(
-		registerMcpTools(
-			server,
-			{ route, deny, wait },
-			{ filter: () => true, context: () => ({ user: 'alice' }) }
-		)
-	).toEqual(['dates-get', 'deny', 'wait'])
-	const client = await connect(server)
+	registerMcpTools(
+		mcp.server,
+		{ ping, wait },
+		{ filter: () => true, context: () => ({}) }
+	)
+	const client = await connect(mcp)
 	try {
-		const { tools } = await client.listTools()
-		expect(
-			tools.map((tool) => [tool.name, tool.annotations?.readOnlyHint])
-		).toEqual([
-			['dates-get', true],
-			['deny', false],
-			['wait', false]
+		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
+			'ping',
+			'wait'
 		])
-		expect(
-			(
-				await client.callTool({
-					name: 'dates-get',
-					arguments: { due: '2026-10-03T00:00:00Z', n: '2' }
-				})
-			).content
-		).toEqual([{ type: 'text', text: '{"year":2026,"n":2,"user":"alice"}' }])
-		expect(
-			(await client.callTool({ name: 'dates-get', arguments: {} })).isError
-		).toBe(true)
-		expect((await client.callTool({ name: 'deny' })).isError).toBe(true)
-		expect((await client.callTool({ name: 'missing' })).isError).toBe(true)
+		expect((await client.callTool({ name: 'ping' })).content).toEqual([
+			{ type: 'text', text: 'pong' }
+		])
 		const abort = new AbortController()
 		const request = client
 			.callTool({ name: 'wait' }, { signal: abort.signal })
@@ -107,28 +77,6 @@ test('MCP SDK v2 lists, validates, coerces, executes and cancels tools', async (
 		abort.abort()
 		await request
 		await cancelled
-	} finally {
-		await client.close()
-		await server.close()
-	}
-})
-
-test('MCP SDK v2 registration works through McpServer.server', async () => {
-	const { fn } = createFn({ procedures: { public: os }, default: 'public' })
-	const mcp = new McpServer(
-		{ name: 'test', version: '1' },
-		{ capabilities: { tools: {} } }
-	)
-	registerMcpTools(
-		mcp.server,
-		{ ping: fn({ name: 'ping', handler: () => 'pong' }) },
-		{ filter: () => true, context: () => ({}) }
-	)
-	const client = await connect(mcp)
-	try {
-		expect((await client.callTool({ name: 'ping' })).content).toEqual([
-			{ type: 'text', text: 'pong' }
-		])
 	} finally {
 		await client.close()
 		await mcp.close()

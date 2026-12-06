@@ -189,7 +189,7 @@ describe('createMastraTool runtime behavior', () => {
 		expect(JSON.stringify(requestContext.toJSON())).not.toContain('"s"')
 	})
 
-	test('tool schemas leave out patterns a standard format repeats, unless kept', () => {
+	test('output schemas leave out patterns a standard format repeats; keepFormatPatterns reaches the input', () => {
 		const byId = fn({
 			name: 'test.byId',
 			procedure: 'public',
@@ -206,17 +206,50 @@ describe('createMastraTool runtime behavior', () => {
 					}
 				}
 			)['~standard'].jsonSchema.input().properties.id
+		// Input-side compaction is covered in mcp.test.ts.
 		const compact = createMastraTool(byId)
-		expect(idOf(compact.inputSchema)).toEqual({
-			type: 'string',
-			format: 'uuid'
-		})
 		expect(idOf(compact.outputSchema)).toEqual({
 			type: 'string',
 			format: 'uuid'
 		})
 		const kept = createMastraTool(byId, { keepFormatPatterns: true })
 		expect(idOf(kept.inputSchema)).toHaveProperty('pattern')
+	})
+
+	test('validates union inputs and passes the raw input on, so transforms run once per pass', async () => {
+		let passes = 0
+		const union = fn({
+			name: 'test.union',
+			procedure: 'public',
+			input: zod.discriminatedUnion('kind', [
+				zod.object({
+					kind: zod.literal('count'),
+					n: zod.string().transform((n) => {
+						passes++
+						return Number(n)
+					})
+				}),
+				zod.object({ kind: zod.literal('date'), due: zod.date() })
+			]),
+			handler: ({ input }) =>
+				input.kind === 'count' ? input.n + 1 : input.due.getUTCFullYear()
+		})
+		const tool = createMastraTool(union, {
+			onExecuteFinish: () => {
+				throw new Error('metrics failure')
+			}
+		})
+		const requestContext = new RequestContext()
+		requestContext.set('orpcContext', {})
+		const ctx = {
+			requestContext,
+			observe: { span: async (_name, run) => run(), log: () => {} }
+		} satisfies Parameters<NonNullable<typeof tool.execute>>[1]
+		expect(await tool.execute?.({ kind: 'count', n: '2' }, ctx)).toBe(3)
+		expect(passes).toBe(2)
+		expect(
+			await tool.execute?.({ kind: 'date', due: new Date('2026-01-01') }, ctx)
+		).toBe(2026)
 	})
 
 	test('allowMissingInputSchema exposes no-input procedures', () => {
