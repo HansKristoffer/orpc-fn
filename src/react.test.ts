@@ -4,7 +4,7 @@ import {
 	QueryClient,
 	QueryClientProvider
 } from '@tanstack/react-query'
-import { act, createElement } from 'react'
+import { act, createElement, Suspense, startTransition, use } from 'react'
 import { create, type ReactTestRenderer } from 'react-test-renderer'
 import {
 	useInvalidationStream,
@@ -210,6 +210,52 @@ describe('useLiveQuery', () => {
 		})
 		expect(stream.connections).toHaveLength(1)
 		await hook.unmount()
+	})
+
+	test('a stream that connects during an uncommitted render keeps the input it opened with', async () => {
+		const stream = createTestStream<Item>()
+		let release!: () => void
+		const gate = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		const subscribe = async (...args: unknown[]) => {
+			await gate
+			return stream.subscribe(...args)
+		}
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retry: false } }
+		})
+		const never = new Promise<never>(() => {})
+		function Probe(props: { input: { id: string }; suspend: boolean }) {
+			useLiveQuery(props.input, options, subscribe)
+			if (props.suspend) use(never)
+			return null
+		}
+		const tree = (input: { id: string }, suspend: boolean) =>
+			createElement(
+				QueryClientProvider,
+				{ client: queryClient },
+				createElement(
+					Suspense,
+					{ fallback: null },
+					createElement(Probe, { input, suspend })
+				)
+			)
+		let renderer!: ReactTestRenderer
+		await act(async () => {
+			renderer = create(tree({ id: '1' }, false))
+		})
+		// A transition render for id 2 suspends: it never commits, so the
+		// stream for id 1 stays open while the hook has already seen id 2.
+		await act(async () => {
+			startTransition(() => renderer.update(tree({ id: '2' }, true)))
+		})
+		await act(async () => release())
+		const first = await stream.opened(1)
+		expect(first.input).toEqual({ id: '1' })
+		await act(() => first.push({ id: '1', name: 'from-1' }))
+		expect(queryClient.getQueryData<Item>(['item', '2'])).toBeUndefined()
+		await act(async () => renderer.unmount())
 	})
 })
 

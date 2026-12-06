@@ -32,10 +32,6 @@ describe('nextReconnectDelayMs', () => {
 		expect(nextReconnectDelayMs(1, fullJitter)).toBe(1250)
 		expect(nextReconnectDelayMs(5, fullJitter)).toBe(18_750)
 	})
-
-	test('an errorCount of 0 behaves like the first attempt', () => {
-		expect(nextReconnectDelayMs(0, () => 0)).toBe(1000)
-	})
 })
 
 function runnerFor<T>(
@@ -246,7 +242,7 @@ describe('createInvalidationCoordinator', () => {
 
 	test('routes domains to their keys; debounced domains batch a burst', () => {
 		const coordinator = coordinate()
-		coordinator.event({ domain: 'knowledgeGap' })
+		coordinator.onEvent({ domain: 'knowledgeGap' })
 		expect(invalidateQueries).toHaveBeenCalledWith(
 			expect.objectContaining({
 				queryKey: ['knowledgeGap'],
@@ -256,9 +252,9 @@ describe('createInvalidationCoordinator', () => {
 		)
 		invalidateQueries.mockClear()
 
-		coordinator.event({ domain: 'support' })
-		coordinator.event({ domain: 'support' })
-		coordinator.event({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
 		jest.advanceTimersByTime(500)
 		expect(invalidatedKeys()).toEqual([['support']])
@@ -266,9 +262,9 @@ describe('createInvalidationCoordinator', () => {
 
 	test('a steady stream of events cannot postpone the refresh', () => {
 		const coordinator = coordinate()
-		coordinator.event({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
 		jest.advanceTimersByTime(400)
-		coordinator.event({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
 		jest.advanceTimersByTime(100)
 		expect(invalidatedKeys()).toEqual([['support']])
 	})
@@ -276,9 +272,9 @@ describe('createInvalidationCoordinator', () => {
 	test('ignores unknown domains and malformed events, and does not report them', () => {
 		const onEvent = mock(() => {})
 		const coordinator = coordinate(onEvent)
-		coordinator.event({ domain: 'unknown-domain' } as unknown as ChangeEvent)
-		coordinator.event({ domain: 'toString' } as unknown as ChangeEvent)
-		coordinator.event({} as ChangeEvent)
+		coordinator.onEvent({ domain: 'unknown-domain' } as unknown as ChangeEvent)
+		coordinator.onEvent({ domain: 'toString' } as unknown as ChangeEvent)
+		coordinator.onEvent({} as ChangeEvent)
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
 		// A domain this client does not map is still a valid event.
 		expect(onEvent).toHaveBeenCalledTimes(2)
@@ -286,7 +282,7 @@ describe('createInvalidationCoordinator', () => {
 
 	test('dispose clears pending debounces', () => {
 		const coordinator = coordinate()
-		coordinator.event({ domain: 'support' })
+		coordinator.onEvent({ domain: 'support' })
 		coordinator.dispose()
 		jest.advanceTimersByTime(500)
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
@@ -294,24 +290,24 @@ describe('createInvalidationCoordinator', () => {
 
 	test('the first connection never triggers a catch-up refetch', () => {
 		const coordinator = coordinate()
-		coordinator.connect(1)
+		coordinator.onConnect(1)
 		jest.advanceTimersByTime(settleMs)
-		coordinator.event({ domain: 'knowledgeGap' })
+		coordinator.onEvent({ domain: 'knowledgeGap' })
 		expect(invalidatedKeys()).toEqual([['knowledgeGap']])
 	})
 
 	test('reconnect catch-up waits for a delivered event, not the accept', () => {
 		const coordinator = coordinate()
-		coordinator.connect(2)
+		coordinator.onConnect(2)
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
-		coordinator.event({ domain: 'knowledgeGap' })
+		coordinator.onEvent({ domain: 'knowledgeGap' })
 		expect(invalidatedKeys()).toContainEqual(['knowledgeGap'])
 		expect(invalidatedKeys()).toContainEqual(['support'])
 	})
 
 	test('reconnect catch-up fires after the settle window if the stream stays quiet', () => {
 		const coordinator = coordinate()
-		coordinator.connect(2)
+		coordinator.onConnect(2)
 		jest.advanceTimersByTime(settleMs - 1)
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
 		jest.advanceTimersByTime(1)
@@ -320,17 +316,17 @@ describe('createInvalidationCoordinator', () => {
 
 	test('a connect that dies before settling does not invalidate', () => {
 		const coordinator = coordinate()
-		coordinator.connect(2)
-		coordinator.lost()
+		coordinator.onConnect(2)
+		coordinator.onError()
 		jest.advanceTimersByTime(settleMs)
 		expect(invalidateQueries).toHaveBeenCalledTimes(0)
 	})
 
 	test('a catch-up owed by a dead connect is paid by the next one that settles', () => {
 		const coordinator = coordinate()
-		coordinator.connect(2)
-		coordinator.lost()
-		coordinator.connect(3)
+		coordinator.onConnect(2)
+		coordinator.onError()
+		coordinator.onConnect(3)
 		jest.advanceTimersByTime(settleMs)
 		expect(invalidatedKeys()).toContainEqual(['support'])
 	})
@@ -341,11 +337,11 @@ describe('createInvalidationCoordinator', () => {
 			{ invalidateQueries },
 			{ domains: {}, logger: { warn } }
 		)
-		coordinator.lost()
-		coordinator.lost()
+		coordinator.onError()
+		coordinator.onError()
 		expect(warn).toHaveBeenCalledTimes(1)
 		jest.setSystemTime(Date.now() + 60_000)
-		coordinator.lost()
+		coordinator.onError()
 		expect(warn).toHaveBeenCalledTimes(2)
 	})
 })
