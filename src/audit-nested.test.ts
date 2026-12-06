@@ -6,7 +6,7 @@ import { type AuditEvent, createFn } from './index.js'
 
 const base = os.$context<{ actorId?: string }>()
 
-describe('nested call audit causation (Slice 2)', () => {
+describe('nested call audit causation', () => {
 	test('propagates correlationId, depth, parentEventId, and rootEventId across nested audited and unaudited calls', async () => {
 		const events: AuditEvent[] = []
 		let requestSeq = 0

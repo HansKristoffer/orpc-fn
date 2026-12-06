@@ -38,7 +38,7 @@ const MAX_DEPTH_MARKER = '[MAX_DEPTH]'
 const CIRCULAR_MARKER = '[CIRCULAR]'
 
 /** Normalize key names so `access_token`, `access-token`, and `accessToken` all match. */
-export function normalizeKey(key: string): string {
+function normalizeKey(key: string): string {
 	return key.toLowerCase().replace(/[_-]/g, '')
 }
 
@@ -60,17 +60,18 @@ function buildDenySet(options: RedactOptions): ReadonlySet<string> {
 	return set
 }
 
-function matchesAllowPath(
-	path: string,
-	allowPaths: readonly string[]
-): 'exact' | 'ancestor' | 'descendant' | 'none' {
-	let ancestor = false
+/** True when `path` is an allowed path, inside one, or on the way to one. */
+function isAllowedPath(path: string, allowPaths: readonly string[]): boolean {
 	for (const allowed of allowPaths) {
-		if (path === allowed) return 'exact'
-		if (path.startsWith(`${allowed}.`)) return 'descendant'
-		if (allowed.startsWith(`${path}.`)) ancestor = true
+		if (
+			path === allowed ||
+			path.startsWith(`${allowed}.`) ||
+			allowed.startsWith(`${path}.`)
+		) {
+			return true
+		}
 	}
-	return ancestor ? 'ancestor' : 'none'
+	return false
 }
 
 export function createRedactor(
@@ -121,19 +122,6 @@ export function createRedactor(
 					)
 				)
 			}
-			if (value instanceof Map) {
-				const out: Record<string, unknown> = {}
-				for (const [entryKey, entryVal] of value.entries()) {
-					const k = String(entryKey)
-					const nextPath = path ? `${path}.${k}` : k
-					if (allowPaths) {
-						const match = matchesAllowPath(nextPath, allowPaths)
-						if (match === 'none') continue
-					}
-					out[k] = walk(entryVal, depth + 1, nextPath, k, ancestors)
-				}
-				return out
-			}
 			if (value instanceof Set) {
 				return Array.from(value, (item, index) =>
 					walk(
@@ -146,12 +134,12 @@ export function createRedactor(
 				)
 			}
 			const out: Record<string, unknown> = {}
-			for (const [entryKey, entryVal] of Object.entries(value)) {
+			for (const [rawKey, entryVal] of value instanceof Map
+				? value
+				: Object.entries(value)) {
+				const entryKey = String(rawKey)
 				const nextPath = path ? `${path}.${entryKey}` : entryKey
-				if (allowPaths) {
-					const match = matchesAllowPath(nextPath, allowPaths)
-					if (match === 'none') continue
-				}
+				if (allowPaths && !isAllowedPath(nextPath, allowPaths)) continue
 				out[entryKey] = walk(entryVal, depth + 1, nextPath, entryKey, ancestors)
 			}
 			return out
