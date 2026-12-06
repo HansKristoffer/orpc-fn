@@ -54,7 +54,7 @@ import {
 	REQUEST_TIMING
 } from '../timing.js'
 
-/** Per-request timings in ms; `fn()` adds `handler_ms`. Sent as Server-Timing. */
+/** Per-request timings in ms, sent as Server-Timing beside the total and handler time. */
 export type RequestTiming = Record<string, number>
 
 const timedWork = new WeakMap<RequestTiming, Map<string, Overlap>>()

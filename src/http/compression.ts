@@ -2,11 +2,11 @@ import { promisify } from 'node:util'
 import zlib from 'node:zlib'
 import { BATCH_CONTENT_TYPE } from '@orpc/server/plugins'
 
-/** Response encodings the mount adapters produce. */
-export type Encoding = 'br' | 'gzip'
+/** Response encodings the mount produces. */
+type Encoding = 'br' | 'gzip'
 
 /** Smaller JSON bodies are sent as they are: the encoding overhead outweighs the gain. */
-export const MIN_COMPRESS_BYTES = 512
+const MIN_COMPRESS_BYTES = 512
 
 // Below 16 KB, sync zlib takes ~30-150 us, faster than libuv threadpool dispatch
 // and avoids threadpool starvation under load. Larger bodies stay async so they
@@ -107,8 +107,8 @@ function compressionKind(
 
 /**
  * The Node response a request is written to. oRPC's Node writer streams a
- * `Blob` body (`Readable.fromWeb(...).pipe(res)`), which costs more than
- * compressing it, so a compressed JSON body goes out in one `res.end(bytes)`.
+ * `Blob` body (`Readable.fromWeb(...).pipe(res)`), about 60 µs more per
+ * response than `res.end(bytes)`, so a compressed JSON body goes out in one.
  */
 export type NodeResponse = {
 	/** A header set on `res` before oRPC ran (Express middleware). */
@@ -284,7 +284,7 @@ function compressWebStream(
 }
 
 /** Compresses a whole body at once. */
-export function compressBytes(
+function compressBytes(
 	encoding: Encoding,
 	bytes: Uint8Array
 ): Uint8Array | Promise<Uint8Array> {
@@ -307,7 +307,7 @@ export function compressBytes(
  * Fast calls arriving ahead of slow ones flush on the next tick, while a
  * burst resolving together collapses into a single native flush (or end).
  */
-export function createCoalescedCompressor(encoding: Encoding): {
+function createCoalescedCompressor(encoding: Encoding): {
 	stream: zlib.Gzip | zlib.BrotliCompress
 	flushSoon: () => void
 	markEnded: () => void
@@ -438,16 +438,14 @@ export function hasHeaderToken(header: string, lowerToken: string): boolean {
 }
 
 /** `vary` with `accept-encoding` added, or undefined when it already covers it. */
-export function varyWithAcceptEncoding(
-	vary: string | undefined
-): string | undefined {
+function varyWithAcceptEncoding(vary: string | undefined): string | undefined {
 	if (!vary) return 'accept-encoding'
 	if (hasHeaderToken(vary, 'accept-encoding')) return undefined
 	return `${vary}, accept-encoding`
 }
 
 /** Strong ETags identify uncompressed bytes; compressing weakens them (RFC 9110). */
-export function weakenEtag(etag: string | undefined): string | undefined {
+function weakenEtag(etag: string | undefined): string | undefined {
 	if (!etag || etag.startsWith('W/')) return undefined
 	return `W/${etag}`
 }

@@ -1,5 +1,5 @@
-// Node `http` glue for orpc-fn/node: header conversion and writing an early
-// Web `Response`.
+// The Node runtime of the mount core, behind orpc-fn/node, and its `http`
+// glue: header conversion, early Web `Response`s, compressed JSON writes.
 import type {
 	IncomingHttpHeaders,
 	IncomingMessage,
