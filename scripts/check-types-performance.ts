@@ -4,9 +4,11 @@ import { join } from 'node:path'
 const root = new URL('../', import.meta.url).pathname
 const temporary = await mkdtemp(join(root, '.type-benchmark-'))
 const count = 300
-/** Allowed growth in instantiations over HEAD before the check fails. */
+/** The sources to compare against; CI passes the PR's base (HEAD^1 of the merge ref). */
+const baseRef = process.env.TYPES_PERF_BASE_REF ?? 'HEAD'
+/** Allowed growth in instantiations over `baseRef` before the check fails. */
 const maxGrowth = Number(process.env.TYPES_PERF_MAX_GROWTH ?? 0.05)
-/** Allowed instantiation overhead of an audit-enabled 300-route app over the non-audit baseline. */
+/** Allowed instantiation overhead of an audit-enabled 300-route app over the same app without audit. */
 const maxAuditOverhead = Number(
 	process.env.TYPES_PERF_MAX_AUDIT_OVERHEAD ?? 0.15
 )
@@ -106,7 +108,7 @@ try {
 		join(temporary, 'current-audit.ts'),
 		fixture('../src/index.js', true)
 	)
-	const archive = Bun.spawn(['git', 'archive', 'HEAD', 'src'], {
+	const archive = Bun.spawn(['git', 'archive', baseRef, 'src'], {
 		cwd: root,
 		stdout: 'pipe'
 	})
@@ -116,26 +118,26 @@ try {
 		stderr: 'inherit'
 	})
 	if ((await archive.exited) || (await extract.exited))
-		throw new Error('Unable to prepare baseline sources')
+		throw new Error(`Unable to read the baseline sources at ${baseRef}`)
 	await writeFile(join(temporary, 'baseline.ts'), fixture('./src/index.js'))
 	const baseline = await check(join(temporary, 'baseline.ts'))
 	const current = await check(join(temporary, 'current.ts'))
 	const currentAudit = await check(join(temporary, 'current-audit.ts'))
-	console.log(`Baseline (${count} routes)\n${baseline}`)
+	console.log(`Baseline at ${baseRef} (${count} routes)\n${baseline}`)
 	console.log(`Current (${count} routes)\n${current}`)
 	console.log(`Current with audit (${count} routes)\n${currentAudit}`)
 	const growth = instantiations(current) / instantiations(baseline) - 1
 	if (!(growth <= maxGrowth)) {
 		console.error(
-			`Instantiations grew ${(growth * 100).toFixed(1)}% (limit ${(maxGrowth * 100).toFixed(0)}%)`
+			`Instantiations grew ${(growth * 100).toFixed(1)}% over ${baseRef} (limit ${(maxGrowth * 100).toFixed(0)}%)`
 		)
 		process.exitCode = 1
 	}
 	const auditOverhead =
-		instantiations(currentAudit) / instantiations(baseline) - 1
+		instantiations(currentAudit) / instantiations(current) - 1
 	if (!(auditOverhead <= maxAuditOverhead)) {
 		console.error(
-			`Audit-enabled instantiations grew ${(auditOverhead * 100).toFixed(1)}% over non-audit baseline (limit ${(maxAuditOverhead * 100).toFixed(0)}%)`
+			`Audit-enabled instantiations grew ${(auditOverhead * 100).toFixed(1)}% over the same routes without audit (limit ${(maxAuditOverhead * 100).toFixed(0)}%)`
 		)
 		process.exitCode = 1
 	}

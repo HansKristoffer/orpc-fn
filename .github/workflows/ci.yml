@@ -43,6 +43,9 @@ jobs:
       REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v4
+        with:
+          # HEAD^1 is the PR's base (or, on main, the previous commit).
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -54,6 +57,8 @@ jobs:
       - run: bun test
       - run: bun run test:client-bundle
       - run: bun run test:types-performance
+        env:
+          TYPES_PERF_BASE_REF: HEAD^1
       - run: bun run attw
       - run: bun run publint
       - run: bun run test:consumers
