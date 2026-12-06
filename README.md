@@ -739,7 +739,6 @@ const persister = createAsyncStoragePersister({ storage: AsyncStorage, ...queryC
 - [Decisions: what oRPC already ships and why this exists](docs/decisions.md)
 - [Releasing](docs/releasing.md)
 - [Independent core, tenant, revision, MCP and Expo examples](examples/adoption/README.md)
-- [Example: Hono, in-memory pub/sub, two routes and a live query](examples/basic/server.ts)
 
 ## License
 
