@@ -17,7 +17,12 @@
 		"types": [
 			"bun"
 		],
-		"noUncheckedIndexedAccess": true
+		"noUncheckedIndexedAccess": true,
+		"paths": {
+			"orpc-fn": ["./src/index.ts"],
+			"orpc-fn/cli": ["./src/procedure-cli.ts"],
+			"orpc-fn/*": ["./src/*.ts", "./src/*/index.ts"]
+		}
 	},
 	"include": [
 		"src",
