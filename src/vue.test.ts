@@ -111,6 +111,27 @@ describe('useOrpcSubscription', () => {
 		expect(stream.connections).toHaveLength(1)
 		app.stop()
 	})
+
+	test('immediate: false closes on a hidden page and stays closed when shown', async () => {
+		const stream = createTestStream<number>()
+		const app = withOrpcApp(() =>
+			useOrpcSubscription(undefined, () => stream.subscribe, {
+				orpc: {},
+				immediate: false
+			})
+		)
+		await app.result.connect()
+		const first = await stream.opened(1)
+		focusManager.setFocused(false)
+		await nextTick()
+		expect(first.closed).toBe(true)
+
+		focusManager.setFocused(true)
+		await nextTick()
+		expect(stream.connections).toHaveLength(1)
+		expect(app.result.status.value).toBe('closed')
+		app.stop()
+	})
 })
 
 describe('useLiveQuery', () => {

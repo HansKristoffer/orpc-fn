@@ -37,7 +37,7 @@ import {
 	toValue,
 	watch
 } from 'vue'
-import { streamCall, userFacingErrorMessage } from './client.js'
+import { userFacingErrorMessage } from './client.js'
 import {
 	createInvalidationCoordinator,
 	createLiveEventWriter,
@@ -50,6 +50,7 @@ import {
 	rawQueryOptions,
 	serializeInputKey
 } from './realtime.js'
+import { streamCall } from './stream-call.js'
 
 export type { InvalidationDomain, LiveConnectionStatus } from './realtime.js'
 
@@ -115,6 +116,9 @@ export function provideOrpc<TClient, TUtils>(
 	app.provide(orpcKey, orpc)
 }
 
+const injectedOrpc = () =>
+	hasInjectionContext() ? inject(orpcKey, null) : null
+
 const missingOrpc = () =>
 	new Error(
 		'orpc-fn/vue: no oRPC client provided. Call provideOrpc(app, { client, utils }) or pass `orpc` to the composable.'
@@ -134,7 +138,7 @@ export function useOrpc(options?: { optional?: false }): RegisteredOrpc
 export function useOrpc(options?: {
 	optional?: boolean
 }): RegisteredOrpc | null {
-	const provided = hasInjectionContext() ? inject(orpcKey, null) : null
+	const provided = injectedOrpc()
 	if (!provided && !options?.optional) throw missingOrpc()
 	return provided as RegisteredOrpc | null
 }
@@ -144,7 +148,7 @@ function useUtilsGetter<TOrpc>(
 	explicit: MaybeRefOrGetter<TOrpc> | undefined
 ): () => TOrpc {
 	if (explicit) return () => toValue(explicit)
-	const provided = hasInjectionContext() ? inject(orpcKey, null) : null
+	const provided = injectedOrpc()
 	return () => {
 		if (!provided) throw missingOrpc()
 		return provided.utils as TOrpc
@@ -318,28 +322,14 @@ export function useOrpcSubscription<
 		)
 	}
 
-	// Visibility closes the stream in both modes; only the re-open waits for `immediate`.
+	// Hiding the page closes the stream in both modes; only auto mode re-opens it.
 	watch(
-		isStreamAllowed,
-		(allowed) => {
-			if (!allowed) void runner.disconnect()
-			else if (toValue(immediate)) {
-				error.value = null
-				void runner.start()
-			}
+		[isStreamAllowed, () => toValue(immediate)],
+		([allowed, auto]) => {
+			if (allowed && auto) void runner.start()
+			else void runner.disconnect()
 		},
 		{ immediate: true }
-	)
-
-	watch(
-		() => toValue(immediate),
-		(auto) => {
-			if (!auto) void runner.disconnect()
-			else if (isStreamAllowed.value) {
-				error.value = null
-				void runner.start()
-			}
-		}
 	)
 
 	// A detached effect scope may own the stream, not just a component.
