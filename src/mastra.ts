@@ -1,16 +1,19 @@
 import type { RequestContext } from '@mastra/core/request-context'
 import { createTool, type Tool } from '@mastra/core/tools'
-import { type AnyProcedure, call } from '@orpc/server'
-import { withAuditChannel } from './audit/bridge.js'
+import type { AnyProcedure } from '@orpc/server'
 import { procedureDefinition, soleSchema } from './compatibility.js'
 import {
-	isObjectJsonSchema,
+	EMPTY_OBJECT_SCHEMA,
+	objectInputJsonSchema,
 	passThroughOutputSchema,
-	rawInputSchema,
-	type ToolSchema
+	procedureInputSchema
 } from './json-schema.js'
 import { readFnMeta, toToolName } from './meta.js'
-import { type ToolErrorOptions, toolErrorText } from './tool-errors.js'
+import {
+	callProcedure,
+	type ToolErrorOptions,
+	toolErrorText
+} from './tool-errors.js'
 import type { MaybePromise, ProcedureInput, ProcedureOutput } from './types.js'
 
 export { toToolName, type ToolErrorOptions }
@@ -89,21 +92,18 @@ export function createMastraTool<TProc extends AnyProcedure>(
 			'Procedure must be created with fn() to use createMastraTool'
 		)
 	}
-	const definition = procedureDefinition(procedure)
-	const procedureInput = soleSchema(
-		definition.inputSchemas,
-		`Mastra tool ${name}`
+	const inputSchema = procedureInputSchema(
+		procedure,
+		`Mastra tool ${name}`,
+		options
 	)
 	const procedureOutput = soleSchema(
-		definition.outputSchemas,
+		procedureDefinition(procedure).outputSchemas,
 		`Mastra tool ${name}`
 	)
-	let inputSchema: ToolSchema | undefined
-	if (procedureInput) {
-		inputSchema = rawInputSchema(procedureInput, options)
-		if (!isObjectJsonSchema(inputSchema['~standard'].jsonSchema.input())) {
+	if (inputSchema) {
+		if (!objectInputJsonSchema(inputSchema))
 			throw new Error(`${name} must take an object input to be an agent tool`)
-		}
 	} else if (!options.allowMissingInputSchema) {
 		throw new Error(
 			`${name} must declare an input schema to be exposed as an agent tool`
@@ -117,19 +117,7 @@ export function createMastraTool<TProc extends AnyProcedure>(
 		id,
 		description: options.description ?? meta.description,
 		requireApproval: options.requireApproval === true,
-		inputSchema:
-			inputSchema ??
-			({
-				'~standard': {
-					version: 1,
-					vendor: 'orpc-fn',
-					validate: () => ({ value: {} }),
-					jsonSchema: {
-						input: () => ({ type: 'object', properties: {} }),
-						output: () => ({ type: 'object', properties: {} })
-					}
-				}
-			} satisfies ToolSchema),
+		inputSchema: inputSchema ?? EMPTY_OBJECT_SCHEMA,
 		...(procedureOutput
 			? {
 					outputSchema: passThroughOutputSchema(procedureOutput, options)
@@ -137,6 +125,7 @@ export function createMastraTool<TProc extends AnyProcedure>(
 			: {}),
 		execute: async (input, ctx) => {
 			const startedAt = performance.now()
+			const signal = ctx?.abortSignal
 			const finish = (outcome: 'success' | 'error') => {
 				try {
 					options.onExecuteFinish?.({
@@ -148,6 +137,11 @@ export function createMastraTool<TProc extends AnyProcedure>(
 					/* A telemetry hook cannot change tool execution. */
 				}
 			}
+			const fail = (error: unknown): never => {
+				finish('error')
+				if (signal?.aborted) throw error
+				throw new Error(toolErrorText(error, id, options))
+			}
 			const requestContext = ctx?.requestContext as RequestContext | undefined
 			let context: unknown
 			if (requestContext) {
@@ -155,9 +149,7 @@ export function createMastraTool<TProc extends AnyProcedure>(
 					try {
 						context = await options.context(requestContext)
 					} catch (error) {
-						finish('error')
-						if (ctx?.abortSignal?.aborted) throw error
-						throw new Error(toolErrorText(error, id, options))
+						fail(error)
 					}
 				} else {
 					context = requestContext.get(contextKey)
@@ -171,20 +163,17 @@ export function createMastraTool<TProc extends AnyProcedure>(
 				)
 			}
 			try {
-				const callContext = withAuditChannel(procedure, context, 'mastra')
-				const result = await call(
+				const result = await callProcedure(
 					procedure,
-					procedureInput ? input : undefined,
-					ctx?.abortSignal
-						? { context: callContext, signal: ctx.abortSignal }
-						: { context: callContext }
+					inputSchema ? input : undefined,
+					context,
+					'mastra',
+					signal
 				)
 				finish('success')
 				return result
 			} catch (error) {
-				finish('error')
-				if (ctx?.abortSignal?.aborted) throw error
-				throw new Error(toolErrorText(error, id, options))
+				return fail(error)
 			}
 		}
 	})
