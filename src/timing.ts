@@ -3,7 +3,6 @@ export const REQUEST_TIMING = Symbol('orpc-fn.requestTiming')
 export type InvocationTiming = {
 	/** Wall-clock during which a top-level procedure ran (see {@link Overlap}). */
 	procedureMs: number
-	calls: number
 	running: Overlap
 }
 

@@ -34,6 +34,7 @@ import {
 } from '../audit/bridge.js'
 import { COMMON_ERROR_STATUSES } from '../compatibility.js'
 import {
+	classifyExpected,
 	errorStatusOf,
 	isExpectedWithStatusMap
 } from '../expected-client-error.js'
@@ -423,7 +424,6 @@ export async function createRequestContext<R extends AnyRouter, Arg>(
 		: rawHeaders
 	const invocation: InvocationTiming = {
 		procedureMs: 0,
-		calls: 0,
 		running: newOverlap()
 	}
 	const mountRequest: MountRequest = { started, timing, headers }
@@ -827,15 +827,9 @@ export function createMounts<R extends AnyRouter, H>(
 	})
 
 	const statusMap = options.errorStatusMap
-	const isExpectedError = (error: unknown) => {
-		if (options.isExpectedError)
-			try {
-				return options.isExpectedError(error)
-			} catch {
-				// A broken rule still reports what the default calls unexpected.
-			}
-		return isExpectedWithStatusMap(error, statusMap)
-	}
+	const isExpectedError = classifyExpected(options.isExpectedError, (error) =>
+		isExpectedWithStatusMap(error, statusMap)
+	)
 	const report = (
 		error: unknown,
 		{ request }: { request: { url: string; method: string } }

@@ -21,7 +21,11 @@ import {
 	openapiMetaPlugin,
 	procedureDefinition
 } from './compatibility.js'
-import { isExpectedClientError, markExpected } from './expected-client-error.js'
+import {
+	classifyExpected,
+	isExpectedClientError,
+	markExpected
+} from './expected-client-error.js'
 import { createFnLive, fnLivePatch, type GuardRunner } from './live/fn-live.js'
 // `FnFactory` takes these from the `orpc-fn/live` entry, not their own files:
 // it puts that entry in every program that uses `createFn`, so declarations
@@ -127,7 +131,6 @@ const INVOCATION = Symbol('orpc-fn.invocation')
 
 function leaveTiming(timing: InvocationTiming): void {
 	timing.procedureMs += leaveOverlap(timing.running)
-	timing.calls++
 }
 const RESERVED_OPTION_SET: ReadonlySet<string> = new Set(RESERVED_OPTION_KEYS)
 
@@ -512,19 +515,12 @@ export function createFn<
 	const auditRuntime =
 		runtime.audit !== undefined ? createAuditRuntime(runtime.audit) : undefined
 	const hasAudit = auditRuntime !== undefined
-	const configuredExpected = runtime.isExpectedError ?? isExpectedClientError
-	// Never throws: telemetry and logging call it while a call settles.
+	const classify = classifyExpected(
+		runtime.isExpectedError,
+		isExpectedClientError
+	)
 	const isExpectedError = (error: unknown) => {
-		let expected: boolean
-		try {
-			expected = configuredExpected(error)
-		} catch {
-			try {
-				expected = isExpectedClientError(error)
-			} catch {
-				expected = false
-			}
-		}
+		const expected = classify(error)
 		// Only the app's own rule is remembered: adapters apply the default
 		// themselves, under their `errorStatusMap`.
 		if (expected && runtime.isExpectedError) markExpected(error)

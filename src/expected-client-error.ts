@@ -76,6 +76,29 @@ export function markExpected(error: unknown): void {
 	if (typeof error === 'object' && error !== null) classifiedExpected.add(error)
 }
 
+/**
+ * @internal `custom`, falling back to `fallback` when it is absent or throws;
+ * never throws, since logging and error reports call it while a call settles.
+ */
+export function classifyExpected(
+	custom: ((error: unknown) => boolean) | undefined,
+	fallback: (error: unknown) => boolean
+): (error: unknown) => boolean {
+	return (error) => {
+		if (custom)
+			try {
+				return custom(error)
+			} catch {
+				// A broken rule still classifies by the default.
+			}
+		try {
+			return fallback(error)
+		} catch {
+			return false
+		}
+	}
+}
+
 function isAbortError(error: unknown): boolean {
 	return (
 		typeof error === 'object' &&
