@@ -332,8 +332,18 @@ export function createInvalidationCoordinator<
 		invalidateAll()
 	}
 
+	function lost() {
+		// Reconnecting is the subscription's job; this connection can no longer settle.
+		clearSettleTimer()
+		const now = Date.now()
+		if (now - lastLostLogAt < DISCONNECT_LOG_INTERVAL_MS) return
+		lastLostLogAt = now
+		options.logger?.warn('invalidation_stream.disconnected')
+	}
+
+	// Named as the subscription's callbacks, so a framework passes them as they are.
 	return {
-		event(event: TEvent) {
+		onEvent(event: TEvent) {
 			// A delivered event proves the connection; no need to wait it out.
 			markHealthy()
 
@@ -355,18 +365,14 @@ export function createInvalidationCoordinator<
 
 			options.onEvent?.(event)
 		},
-		connect(connectionId: number) {
+		onConnect(connectionId: number) {
 			clearSettleTimer()
 			catchUpPending ||= connectionId > 1
 			if (catchUpPending) settleTimer = setTimeout(markHealthy, SETTLE_MS)
 		},
-		lost() {
-			// Reconnecting is the subscription's job; this connection can no longer settle.
-			clearSettleTimer()
-			const now = Date.now()
-			if (now - lastLostLogAt < DISCONNECT_LOG_INTERVAL_MS) return
-			lastLostLogAt = now
-			options.logger?.warn('invalidation_stream.disconnected')
+		onError: lost,
+		onClose(info?: { intentional: boolean }) {
+			if (!info?.intentional) lost()
 		},
 		dispose() {
 			clearSettleTimer()
@@ -377,50 +383,174 @@ export function createInvalidationCoordinator<
 	}
 }
 
+/** Folds a stream event into the cached data; `undefined` skips the write. */
+export type ApplyEvent<TStreamEvent, TData> = (
+	event: TStreamEvent,
+	previous: TData | undefined
+) => TData | undefined
+
+/** The `useLiveQuery` options Vue and React share; each adds its gates. */
+export type LiveQueryCacheOptions<TInput, TRouteData, TStreamEvent, TData> = {
+	/**
+	 * Convert the route output once at fetch time into a differently typed
+	 * cache; `applyEvent` then reduces stream events into that cache.
+	 */
+	select?: (data: TRouteData) => TData
+	/**
+	 * The raw route output of a seed before `select` drops fields. `input` is
+	 * what the seed was fetched for, so a seed that resolves after the input
+	 * moved on can be told apart.
+	 */
+	onSeed?: (data: TRouteData, input: TInput) => void
+	/**
+	 * Fold a stream event into the cached data. Required when the stream sends
+	 * something other than the cached type (an `fnLive` patch route, or a
+	 * `select`ed cache). Return `undefined` to skip the write.
+	 */
+	applyEvent?: ApplyEvent<TStreamEvent, NoInfer<TData>>
+	/**
+	 * Reconcile a fetched seed with what the stream already wrote. The HTTP
+	 * request can resolve last, so a plain overwrite would drop events that
+	 * arrived while it was in flight. Default: take the fetched value.
+	 */
+	mergeSeed?: (
+		fetched: NoInfer<TData>,
+		cached: NoInfer<TData> | undefined
+	) => NoInfer<TData>
+	/**
+	 * Show the previous key's data while a new key loads (default: true). Pass
+	 * false when the key says which entity is shown, not just how it is
+	 * filtered: another conversation's timeline must not stand in for this one.
+	 */
+	keepPreviousData?: boolean
+}
+
 /**
- * Which connection and query key the open live stream belongs to. An event
- * counts only while both still match: the input changes synchronously but the
- * stream is torn down asynchronously, so a frame in flight from the previous
- * subscription would otherwise land in the new key (and, with
- * `staleTime: Infinity`, stay there).
+ * `useLiveQuery`'s options argument: optional while the stream sends the
+ * cached type, else required with `applyEvent`. A conditional rest parameter
+ * on one signature, not overloads: TypeScript fixes an untyped callback's
+ * parameters at the first overload it tries, which made valid calls fail.
  */
-export function createStreamScope() {
-	let openConnectionId: number | null = null
-	let openKeyHash: string | null = null
+export type LiveQueryOptionsArg<TStreamEvent, TData, TOptions> = [
+	TStreamEvent
+] extends [TData]
+	? [options?: TOptions]
+	: [
+			options: TOptions & {
+				applyEvent: ApplyEvent<TStreamEvent, NoInfer<TData>>
+			}
+		]
+
+/** The part of a TanStack `QueryClient` a live query writes through. */
+type LiveQueryCache = {
+	getQueryData(queryKey: QueryKeyLike): unknown
+	setQueryData(queryKey: QueryKeyLike, data: unknown): unknown
+}
+
+/**
+ * Query options as `useLiveQuery` reads them. oRPC's are plain objects at
+ * runtime; the framework types (vue-query wraps fields in `MaybeRefDeep`)
+ * are read through this one shape.
+ */
+export type RawQueryOptions<TRouteData> = {
+	queryKey: QueryKeyLike
+	queryFn?: (context: unknown) => Promise<TRouteData>
+	enabled?: unknown
+	meta?: Record<string, unknown>
+}
+
+export const rawQueryOptions = <TRouteData>(options: unknown) =>
+	options as RawQueryOptions<TRouteData>
+
+/**
+ * The query a live query runs: the HTTP seed (converted by `select`,
+ * reported to `onSeed`, reconciled by `mergeSeed`), never stale on its own,
+ * and marked `meta.live` so invalidation streams leave it alone.
+ */
+export function liveQueryOptions<TInput, TRouteData, TData>(
+	raw: RawQueryOptions<TRouteData>,
+	live: {
+		input: TInput
+		options: Omit<
+			LiveQueryCacheOptions<TInput, TRouteData, never, TData>,
+			'applyEvent'
+		>
+		enabled: unknown
+		queryClient: LiveQueryCache
+		/** TanStack's `keepPreviousData`, passed in so this file imports no TanStack package. */
+		placeholderData: unknown
+	}
+): Record<string, unknown> {
+	const { select, onSeed, mergeSeed, keepPreviousData } = live.options
+	const { queryFn: fetch, queryKey } = raw
+	// The cache is read after the request resolves: stream events can arrive
+	// while it is in flight.
+	const queryFn =
+		fetch && (select || onSeed || mergeSeed)
+			? async (context: unknown): Promise<TData> => {
+					const fetched = await fetch(context)
+					onSeed?.(fetched, live.input)
+					// Without `select` the route output is the cache type.
+					const data = select ? select(fetched) : (fetched as unknown as TData)
+					return mergeSeed
+						? mergeSeed(
+								data,
+								live.queryClient.getQueryData(queryKey) as TData | undefined
+							)
+						: data
+				}
+			: fetch
 	return {
-		open(connectionId: number, keyHash: string) {
-			openConnectionId = connectionId
-			openKeyHash = keyHash
-		},
-		owns: (connectionId: number, keyHash: string) =>
-			connectionId === openConnectionId && keyHash === openKeyHash
+		...raw,
+		...(queryFn ? { queryFn } : {}),
+		enabled: live.enabled,
+		...(keepPreviousData === false
+			? {}
+			: { placeholderData: live.placeholderData }),
+		staleTime: Number.POSITIVE_INFINITY,
+		meta: { ...raw.meta, live: true }
 	}
 }
 
 /**
- * Wrap a live query's HTTP `queryFn`: report the raw seed, convert it with
- * `select`, and reconcile it with what the stream already wrote. The cache is
- * read after the request resolves, because stream events can arrive while it
- * is in flight.
+ * Writes a live query's stream events into its cache entry. An event counts
+ * only while the stream's own input is still the subscription input: the
+ * input changes synchronously but the stream is torn down asynchronously, so
+ * a frame in flight from the previous subscription would otherwise land in
+ * the new key (and, with `staleTime: Infinity`, stay there).
  */
-export function seedQueryFn<TRouteData, TData, TInput>(
-	queryFn: (context: unknown) => Promise<TRouteData>,
-	options: {
-		input: TInput
-		readCache: () => TData | undefined
-		select?: ((data: TRouteData) => TData) | undefined
-		onSeed?: ((data: TRouteData, input: TInput) => void) | undefined
-		mergeSeed?:
-			| ((fetched: TData, cached: TData | undefined) => TData)
+export function createLiveEventWriter<TStreamEvent, TData>(
+	queryClient: LiveQueryCache,
+	current: () => {
+		queryKey: QueryKeyLike
+		subscriptionKey: string
+		applyEvent?: ApplyEvent<TStreamEvent, TData> | undefined
+		onEvent?:
+			| ((event: TStreamEvent, meta: { connectionId: number }) => void)
 			| undefined
 	}
 ) {
-	const { select, onSeed, mergeSeed } = options
-	return async (context: unknown): Promise<TData> => {
-		const fetched = await queryFn(context)
-		onSeed?.(fetched, options.input)
-		// Without `select` the route output is the cache type.
-		const data = select ? select(fetched) : (fetched as unknown as TData)
-		return mergeSeed ? mergeSeed(data, options.readCache()) : data
+	let openConnectionId: number | null = null
+	let openKey: string | null = null
+	return {
+		connect(connectionId: number) {
+			openConnectionId = connectionId
+			openKey = current().subscriptionKey
+		},
+		event(event: TStreamEvent, connectionId: number) {
+			const { queryKey, subscriptionKey, applyEvent, onEvent } = current()
+			// The consumer callback must not see an event for a scope no longer shown.
+			if (connectionId !== openConnectionId || openKey !== subscriptionKey)
+				return
+			// Without `applyEvent` the stream event is the cache type.
+			const next = applyEvent
+				? applyEvent(
+						event,
+						queryClient.getQueryData(queryKey) as TData | undefined
+					)
+				: (event as unknown as TData)
+			if (next !== undefined) queryClient.setQueryData(queryKey, next)
+			onEvent?.(event, { connectionId })
+		}
 	}
 }

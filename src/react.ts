@@ -11,12 +11,15 @@ import {
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
 	createInvalidationCoordinator,
-	createStreamScope,
+	createLiveEventWriter,
 	createSubscriptionRunner,
 	type InvalidationStreamOptions,
 	type LiveConnectionStatus,
+	type LiveQueryCacheOptions,
+	type LiveQueryOptionsArg,
+	liveQueryOptions,
+	rawQueryOptions,
 	type SubscriptionRunner,
-	seedQueryFn,
 	serializeInputKey
 } from './realtime.js'
 import { streamCall } from './stream-call.js'
@@ -123,48 +126,19 @@ export function useOrpcSubscription<TInput, TEvent>(
 	return { status }
 }
 
-type ApplyEvent<TStreamEvent, TData> = (
-	event: TStreamEvent,
-	previous: TData | undefined
-) => TData | undefined
-
 type LiveQueryOptions<
 	TInput,
 	TRouteData,
 	TStreamEvent,
 	TData,
 	TSubscriptionInput
-> = {
+> = LiveQueryCacheOptions<TInput, TRouteData, TStreamEvent, TData> & {
 	/** Run the query and its stream (default: true). */
 	enabled?: boolean | undefined
 	/** Input for the stream when it differs from the query's. */
 	subscriptionInput?: TSubscriptionInput | undefined
-	/**
-	 * Convert the route output once at fetch time into a differently typed
-	 * cache; `applyEvent` then reduces stream events into that cache.
-	 */
-	select?: (data: TRouteData) => TData
-	/** The raw route output of a seed, before `select` drops fields. */
-	onSeed?: (data: TRouteData, input: TInput) => void
-	/**
-	 * Fold a stream event into the cached data. Required when the stream sends
-	 * something other than the cached type (an `fnLive` patch route, or a
-	 * `select`ed cache). Return `undefined` to skip the write.
-	 */
-	applyEvent?: ApplyEvent<TStreamEvent, NoInfer<TData>>
 	onEvent?: (event: TStreamEvent, meta: { connectionId: number }) => void
 	onError?: ((error: Error) => void) | undefined
-	/**
-	 * Reconcile a fetched seed with what the stream already wrote. The HTTP
-	 * request can resolve last, so a plain overwrite would drop events that
-	 * arrived while it was in flight. Default: take the fetched value.
-	 */
-	mergeSeed?: (
-		fetched: NoInfer<TData>,
-		cached: NoInfer<TData> | undefined
-	) => NoInfer<TData>
-	/** Show the previous key's data while a new key loads (default: true). */
-	keepPreviousData?: boolean
 	/** Close the stream while the app is not focused (default: true). */
 	pauseWhenUnfocused?: boolean | undefined
 }
@@ -185,9 +159,6 @@ type LiveQueryResult<TData, TError> = UseQueryResult<TData, TError> & {
  * ```tsx
  * const order = useLiveQuery({ id }, (input) => orpc.order.get.queryOptions({ input }), client.order.watch)
  * ```
- *
- * One signature, not overloads: TypeScript fixes an untyped callback's
- * parameters at the first overload it tries, which made valid calls fail.
  */
 export function useLiveQuery<
 	TInput,
@@ -201,25 +172,17 @@ export function useLiveQuery<
 	input: TInput,
 	queryOptionsFn: LiveQueryOptionsFn<TInput, TRouteData, TError, TQueryKey>,
 	subscribe: SubscribeFn<NoInfer<TSubscriptionInput>, TStreamEvent>,
-	...options: [TStreamEvent] extends [TData]
-		? [
-				options?: LiveQueryOptions<
-					TInput,
-					TRouteData,
-					TStreamEvent,
-					TData,
-					TSubscriptionInput
-				>
-			]
-		: [
-				options: LiveQueryOptions<
-					TInput,
-					TRouteData,
-					TStreamEvent,
-					TData,
-					TSubscriptionInput
-				> & { applyEvent: ApplyEvent<TStreamEvent, NoInfer<TData>> }
-			]
+	...options: LiveQueryOptionsArg<
+		TStreamEvent,
+		TData,
+		LiveQueryOptions<
+			TInput,
+			TRouteData,
+			TStreamEvent,
+			TData,
+			TSubscriptionInput
+		>
+	>
 ): LiveQueryResult<TData, TError>
 export function useLiveQuery<
 	TInput,
@@ -243,15 +206,8 @@ export function useLiveQuery<
 ): LiveQueryResult<TData, TError> {
 	const queryClient = useQueryClient()
 	const focused = useIsFocused()
-	const [scope] = useState(createStreamScope)
 
-	// oRPC query options are plain objects; `queryFn` is read through one shape.
-	const raw = queryOptionsFn(input) as unknown as {
-		queryKey: QueryKey
-		queryFn?: (context: unknown) => Promise<TRouteData>
-		enabled?: UseQueryOptions['enabled']
-		meta?: Record<string, unknown>
-	} & Record<string, unknown>
+	const raw = rawQueryOptions<TRouteData>(queryOptionsFn(input))
 	const subInput = (
 		options.subscriptionInput === undefined ? input : options.subscriptionInput
 	) as TSubscriptionInput
@@ -260,52 +216,35 @@ export function useLiveQuery<
 	const subKeyHash = useSerializedInputKey(subInput)
 	const latest = useRef({ raw, subKeyHash, options })
 	latest.current = { raw, subKeyHash, options }
+	const [writer] = useState(() =>
+		createLiveEventWriter<TStreamEvent, TData>(queryClient, () => ({
+			queryKey: latest.current.raw.queryKey,
+			subscriptionKey: latest.current.subKeyHash,
+			applyEvent: latest.current.options.applyEvent,
+			onEvent: latest.current.options.onEvent
+		}))
+	)
 
 	const { status } = useOrpcSubscription(subInput, subscribe, {
 		enabled: options.enabled,
 		pauseWhenUnfocused: options.pauseWhenUnfocused,
 		onError: options.onError,
-		onConnect: (connectionId) =>
-			scope.open(connectionId, latest.current.subKeyHash),
-		onEvent: (event, { connectionId }) => {
-			const current = latest.current
-			// The consumer callback must not see an event for a scope no longer shown.
-			if (!scope.owns(connectionId, current.subKeyHash)) return
-			// Without `applyEvent` the stream event is the cache type (the first overload).
-			const applyEvent =
-				current.options.applyEvent ??
-				((streamEvent: TStreamEvent) => streamEvent as unknown as TData)
-			const key = current.raw.queryKey
-			const next = applyEvent(event, queryClient.getQueryData<TData>(key))
-			if (next !== undefined) queryClient.setQueryData(key, next)
-			current.options.onEvent?.(event, { connectionId })
-		}
+		onConnect: writer.connect,
+		onEvent: (event, { connectionId }) => writer.event(event, connectionId)
 	})
 
-	const wrapsSeed = options.select || options.mergeSeed || options.onSeed
-	const queryFn =
-		raw.queryFn && wrapsSeed
-			? seedQueryFn(raw.queryFn, {
-					input,
-					readCache: () => queryClient.getQueryData<TData>(raw.queryKey),
-					select: options.select,
-					onSeed: options.onSeed,
-					mergeSeed: options.mergeSeed
-				})
-			: raw.queryFn
 	const runs =
 		options.enabled !== false &&
 		(options.pauseWhenUnfocused === false || focused)
-	const query = useQuery({
-		...raw,
-		...(queryFn ? { queryFn } : {}),
-		enabled: runs ? (raw.enabled ?? true) : false,
-		...(options.keepPreviousData === false
-			? {}
-			: { placeholderData: keepPreviousData }),
-		staleTime: Number.POSITIVE_INFINITY,
-		meta: { ...raw.meta, live: true }
-	} as UseQueryOptions<TData, TError, TData, QueryKey>)
+	const query = useQuery(
+		liveQueryOptions(raw, {
+			input,
+			options,
+			enabled: runs ? (raw.enabled ?? true) : false,
+			queryClient,
+			placeholderData: keepPreviousData
+		}) as unknown as UseQueryOptions<TData, TError, TData, QueryKey>
+	)
 
 	return Object.assign(query, { liveStatus: status })
 }
@@ -339,23 +278,18 @@ export function useInvalidationStream<
 	const latestOptions = useRef(options)
 	latestOptions.current = options
 	// `domains`, `refetchType` and `logger` are read on mount; `onEvent` stays current.
-	const [coordinator] = useState(() =>
+	const [{ dispose, ...callbacks }] = useState(() =>
 		createInvalidationCoordinator<TEvent>(queryClient, {
 			...options,
 			onEvent: (event) => latestOptions.current.onEvent?.(event)
 		})
 	)
-	useEffect(() => coordinator.dispose, [coordinator])
+	useEffect(() => dispose, [dispose])
 
 	return useOrpcSubscription<TInput, TEvent>(input, subscribe, {
 		enabled: options.enabled,
 		pauseWhenUnfocused: options.pauseWhenUnfocused,
-		onEvent: coordinator.event,
-		onConnect: coordinator.connect,
-		onError: coordinator.lost,
-		onClose: (info) => {
-			if (!info?.intentional) coordinator.lost()
-		}
+		...callbacks
 	})
 }
 
