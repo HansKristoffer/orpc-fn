@@ -16,7 +16,9 @@ const nextMessageId = () => `${ID_PREFIX}${++nextMessageSeq}`
 
 const FALLBACK = Symbol('orpc-fn.codecFallback')
 const walkPath: (string | number)[] = []
-let walkMeta: LegacyMeta[] | null = null
+// Never mutated: the first `Date` replaces it with a fresh list.
+const NO_DATES: LegacyMeta[] = []
+let walkMeta = NO_DATES
 
 /**
  * Single-pass serializer for plain JSON values and valid `Date`s (zero object
@@ -53,7 +55,7 @@ function serializeFast(value: unknown, depth: number): unknown {
 		if (Number.isNaN((value as Date).getTime())) return FALLBACK
 		const entry: LegacyMeta = [1]
 		for (let i = 0; i < walkPath.length; i++) entry.push(walkPath[i]!)
-		if (walkMeta === null) walkMeta = [entry]
+		if (walkMeta === NO_DATES) walkMeta = [entry]
 		else walkMeta.push(entry)
 		return (value as Date).toISOString()
 	}
@@ -84,11 +86,11 @@ function serializeFast(value: unknown, depth: number): unknown {
 
 /**
  * Runs `serializeFast` from the root. Unless it returns `FALLBACK`, `walkMeta`
- * then holds the value's `Date` entries (null for none) until the next call.
+ * then holds the value's `Date` entries until the next call.
  */
 function serializeRoot(value: unknown): unknown {
 	walkPath.length = 0
-	walkMeta = null
+	walkMeta = NO_DATES
 	return serializeFast(value, 0)
 }
 
@@ -113,7 +115,7 @@ export function encodePayload(
 			[MARKER]: 2,
 			id,
 			json: fast,
-			meta: walkMeta ?? EMPTY_META
+			meta: walkMeta
 		})
 	}
 	const { json, meta = EMPTY_META, maps, blobs } = rpcJson.serializeJson(value)
@@ -130,7 +132,7 @@ export function encodePayload(
 /** A comparable serialization of a snapshot; undefined when it holds files. */
 export function snapshotKey(value: unknown): string | undefined {
 	const fast = serializeRoot(value)
-	if (fast !== FALLBACK) return JSON.stringify([fast, walkMeta ?? EMPTY_META])
+	if (fast !== FALLBACK) return JSON.stringify([fast, walkMeta])
 	const serialized = rpcJson.serializeJson(value)
 	if (serialized.maps?.length || serialized.blobs?.length) return undefined
 	return JSON.stringify([serialized.json, serialized.meta ?? EMPTY_META])

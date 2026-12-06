@@ -15,9 +15,10 @@ const LEGACY_TYPES: readonly string[] = [
 	'set',
 	'map'
 ]
-const LEGACY_CODES: Record<string, number> = Object.fromEntries(
-	LEGACY_TYPES.map((type, code) => [type, code])
-)
+const LEGACY_CODES: Record<string, number> = {}
+LEGACY_TYPES.forEach((type, code) => {
+	LEGACY_CODES[type] = code
+})
 
 export type LegacyMeta = [code: number, ...path: (string | number)[]]
 

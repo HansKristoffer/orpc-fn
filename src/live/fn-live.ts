@@ -698,7 +698,7 @@ export function createFnLive(runtime: {
 							sent = key
 							return next
 						}
-						return streamLiveSnapshots({
+						return streamLiveSnapshots<unknown, unknown, unknown>({
 							...streamOptions,
 							applyBatch,
 							apply: (event, previous) => applyBatch([event], previous)
@@ -706,7 +706,7 @@ export function createFnLive(runtime: {
 					}
 
 					const stateSchema = live.stateSchema as AnySchema
-					return streamLiveSnapshots({
+					return streamLiveSnapshots<unknown, unknown, unknown>({
 						...streamOptions,
 						apply: async (event, previous) => {
 							if (needsAuthorize) await authorize()

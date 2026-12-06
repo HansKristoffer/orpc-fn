@@ -651,21 +651,21 @@ const resolveChannel = (
 /**
  * @internal The body of a subscribe route. Opens on the first read, so a
  * stream nobody reads holds nothing. The stream counts as opened for audit
- * only once the subscription is live and `start` (fnLive's snapshot) has
- * succeeded; it is always closed at the end.
+ * only once the subscription is live and `start` (fnLive's snapshot), when
+ * given, has succeeded; it is always closed at the end.
  */
-export async function* streamSubscription<T>(
+export async function* streamSubscription(
 	audit: AuditInvocationHandle | undefined,
 	open: () => Promise<LiveSubscription>,
-	start: (
+	/** What to stream instead of the subscription's own events. */
+	start?: (
 		subscription: LiveSubscription
-	) => AsyncIterable<T> | Promise<AsyncIterable<T>>
-): AsyncGenerator<T, void, unknown> {
+	) => Promise<AsyncGenerator<unknown, void, unknown>>
+): AsyncGenerator<unknown, void, unknown> {
 	const subscription = await open()
 	try {
 		if (!subscription.isClosed()) {
-			const started = start(subscription)
-			const events = isPromiseLike(started) ? await started : started
+			const events = start ? await start(subscription) : subscription.events
 			if (!subscription.isClosed()) {
 				if (audit) {
 					await audit.markStreamOpened()
@@ -1478,10 +1478,8 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				context: unknown
 				signal: AbortSignal | undefined
 			}) =>
-				streamSubscription(
-					options.auditOf?.(context),
-					() => channel.open({ input, context, signal }),
-					(subscription) => subscription.events
+				streamSubscription(options.auditOf?.(context), () =>
+					channel.open({ input, context, signal })
 				)
 		})
 
