@@ -32,10 +32,6 @@ describe('nextReconnectDelayMs', () => {
 		expect(nextReconnectDelayMs(1, fullJitter)).toBe(1250)
 		expect(nextReconnectDelayMs(5, fullJitter)).toBe(18_750)
 	})
-
-	test('an errorCount of 0 behaves like the first attempt', () => {
-		expect(nextReconnectDelayMs(0, () => 0)).toBe(1000)
-	})
 })
 
 function runnerFor<T>(

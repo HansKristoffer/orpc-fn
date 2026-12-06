@@ -32,9 +32,8 @@ export function nextReconnectDelayMs(
 	errorCount: number,
 	random: () => number = Math.random
 ): number {
-	const attempt = Math.max(1, errorCount)
 	const base = Math.min(
-		BASE_RECONNECT_DELAY_MS * 2 ** (attempt - 1),
+		BASE_RECONNECT_DELAY_MS * 2 ** (errorCount - 1),
 		MAX_RECONNECT_DELAY_MS
 	)
 	return Math.round(base + base * 0.25 * random())
@@ -67,9 +66,9 @@ export function createSubscriptionRunner<TEvent>(
 	let abortController: AbortController | null = null
 	let iterator: AsyncIterator<TEvent> | null = null
 	let connectPromise: Promise<void> | null = null
+	// A disconnect bumps this, so a connection whose id still matches was never
+	// torn down on purpose: its end or failure is unexpected and may retry.
 	let activeConnectionId = 0
-	/** Set by deliberate teardown so stream-end does not schedule a retry. */
-	let intentionalDisconnect = false
 	let errorCount = 0
 	let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 	let disposed = false
@@ -86,13 +85,11 @@ export function createSubscriptionRunner<TEvent>(
 	}
 
 	function scheduleReconnect() {
-		if (intentionalDisconnect || disposed || reconnectTimer !== null) return
-		if (!options.shouldReconnect()) return
+		if (reconnectTimer !== null || !options.shouldReconnect()) return
+		// disconnect() clears the timer, so a firing timer was never cancelled.
 		reconnectTimer = setTimeout(() => {
 			reconnectTimer = null
-			if (disposed || intentionalDisconnect || !options.shouldReconnect())
-				return
-			void connect()
+			if (options.shouldReconnect()) void connect()
 		}, nextReconnectDelayMs(errorCount))
 	}
 
@@ -124,7 +121,6 @@ export function createSubscriptionRunner<TEvent>(
 		if (status === 'connected') return
 		clearReconnectTimer()
 
-		intentionalDisconnect = false
 		const thisConnect = (async () => {
 			setStatus('connecting')
 			// Claim the generation and controller before awaiting, so a
@@ -164,14 +160,15 @@ export function createSubscriptionRunner<TEvent>(
 		localIterator: AsyncIterator<TEvent>,
 		connectionId: number
 	) {
+		// Status leaves 'connected' only through handleUnexpectedEnd (which ends
+		// this loop) or disconnect (which bumps the id), so the id check suffices.
 		try {
-			while (status === 'connected' && connectionId === activeConnectionId) {
+			while (connectionId === activeConnectionId) {
 				const result = await localIterator.next()
-				if (status !== 'connected' || connectionId !== activeConnectionId)
-					return
+				if (connectionId !== activeConnectionId) return
 				if (result.done) {
 					// Proxy or idle end after a live connect: recoverable.
-					if (!intentionalDisconnect) handleUnexpectedEnd(null)
+					handleUnexpectedEnd(null)
 					return
 				}
 				// Reset backoff only once the stream delivers. A server that accepts
@@ -180,18 +177,12 @@ export function createSubscriptionRunner<TEvent>(
 				options.onEvent(result.value, connectionId)
 			}
 		} catch (error) {
-			if (connectionId !== activeConnectionId) return
-			if (abortController?.signal.aborted || intentionalDisconnect) {
-				setStatus('closed')
-				options.onClose?.({ intentional: true })
-				return
-			}
-			handleUnexpectedEnd(toError(error), localIterator)
+			if (connectionId === activeConnectionId)
+				handleUnexpectedEnd(toError(error), localIterator)
 		}
 	}
 
 	async function disconnect(): Promise<void> {
-		intentionalDisconnect = true
 		clearReconnectTimer()
 		if (status === 'idle') return
 
@@ -215,7 +206,6 @@ export function createSubscriptionRunner<TEvent>(
 		/** Connect with a fresh retry budget (input change, foreground, re-enable). */
 		start() {
 			errorCount = 0
-			intentionalDisconnect = false
 			clearReconnectTimer()
 			return connect()
 		},
