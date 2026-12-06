@@ -908,12 +908,12 @@ export function createMounts<R extends AnyRouter, H>(
 			...(statusMap
 				? { errorStatusMap: { ...COMMON_ERROR_STATUSES, ...statusMap } }
 				: {}),
-			// Keep-alive under proxy idle timers (~30s); oRPC 2's default is 15s too.
+			// oRPC's default keep-alive, every 15s, stays under proxy idle timers (~30s).
 			eventStream: {
 				keepAlive:
-					sseKeepAlive === false
-						? false
-						: { interval: sseKeepAlive === true ? 15_000 : sseKeepAlive }
+					typeof sseKeepAlive === 'number'
+						? { interval: sseKeepAlive }
+						: sseKeepAlive
 			}
 		}
 	}

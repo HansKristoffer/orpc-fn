@@ -573,6 +573,13 @@ for (const adapter of adapters) {
 			const gzip = await call('gzip')
 			expect(gzip.headers['content-encoding']).toBe('gzip')
 			expect(decode(gzip)).toEqual({ json: { rows } })
+			// The higher q wins; q=0 refuses.
+			for (const [accept, encoding] of [
+				['gzip;q=0.5, br;q=0.9', 'br'],
+				['gzip;q=0.9, br;q=0.5', 'gzip'],
+				['gzip;q=0, identity', undefined]
+			] as const)
+				expect((await call(accept)).headers['content-encoding']).toBe(encoding)
 
 			const identity = await call()
 			expect(identity.headers['content-encoding']).toBeUndefined()
