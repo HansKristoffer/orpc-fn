@@ -46,11 +46,28 @@ export function positiveInteger(value: number, name: string): number {
 	return value
 }
 
-export function safely(callback: (() => unknown) | undefined): void {
+/** Throws unless `value` is a finite number of at least zero. */
+export function nonNegative(value: number, name: string): void {
+	if (!Number.isFinite(value) || value < 0)
+		throw new RangeError(`orpc-fn: ${name} must be finite and nonnegative`)
+}
+
+/** Runs an observability callback; its failure must not disrupt delivery. */
+export function safely<T>(
+	callback: ((value: T) => unknown) | undefined,
+	value?: T
+): void {
 	try {
-		callback?.()
+		callback?.(value as T)
 	} catch {
 		/* Observability must not disrupt delivery. */
+	}
+}
+
+/** What {@link waitFor} rejects with when the initialization bound passes. */
+export class InitializationTimeoutError extends Error {
+	constructor() {
+		super('orpc-fn: subscription initialization timed out')
 	}
 }
 
@@ -70,8 +87,7 @@ export async function waitFor<T>(
 				abort = () => reject(signal.reason)
 				signal.addEventListener('abort', abort, { once: true })
 				timer = setTimeout(
-					() =>
-						reject(new Error('orpc-fn: subscription initialization timed out')),
+					() => reject(new InitializationTimeoutError()),
 					timeoutMs
 				)
 			})
