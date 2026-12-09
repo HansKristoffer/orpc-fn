@@ -506,3 +506,177 @@ describe('publish (ported from gey-mono mirrorChannel/publishMany)', () => {
 		await expect(publisher.publish({})).rejects.toThrow('need a transport')
 	})
 })
+
+describe('disconnectPubSubSubscribers', () => {
+	type SessionContext = { userId: string; sessionId: string }
+
+	function createSessionApp() {
+		const warnings: string[] = []
+		const app = createFn({
+			procedures: {
+				authed: os.$context<SessionContext>()
+			},
+			default: 'authed',
+			logger: () => ({
+				...quiet,
+				warn: (message: string) => warnings.push(message)
+			}),
+			pubsub: { transport }
+		})
+		const updates = app.createPubSub({
+			authFn: true,
+			name: 'session.updates',
+			channel: ({ room }) => `room:${room}`,
+			inputSchema: z.object({ room: z.string() }),
+			eventSchema: z.object({ text: z.string() })
+		})
+		return { app, updates, warnings }
+	}
+
+	test('disconnects only matching subscribers immediately, cleans up transport listeners, and leaves others running', async () => {
+		const { app, updates } = createSessionApp()
+		const a = await call(
+			updates.subscribe,
+			{ room: 'r1' },
+			{ context: { userId: 'u1', sessionId: 's1' } }
+		)
+		const b = await call(
+			updates.subscribe,
+			{ room: 'r2' },
+			{ context: { userId: 'u1', sessionId: 's2' } }
+		)
+		const c = await call(
+			updates.subscribe,
+			{ room: 'r2' },
+			{ context: { userId: 'u2', sessionId: 's3' } }
+		)
+
+		const nextA = a.next()
+		const nextB = b.next()
+		const nextC = c.next()
+		await settle()
+		expect(app.activePubSubSubscriberCount()).toBe(3)
+
+		// Lock out u1: both r1 and r2 subscriptions for u1 end immediately; r1 has no listeners left.
+		expect(
+			app.disconnectPubSubSubscribers(({ context }) => context.userId === 'u1')
+		).toBe(2)
+		expect((await nextA).done).toBe(true)
+		expect((await nextB).done).toBe(true)
+		expect(app.activePubSubSubscriberCount()).toBe(1)
+		expect(unsubscribeCalls).toEqual(['room:r1'])
+
+		// u2 on r2 keeps receiving events untouched.
+		emit('room:r2', { text: 'hello u2' })
+		expect((await nextC).value).toEqual({ text: 'hello u2' })
+
+		// Parked subscriber (after a yield, no pending .next()) is also torn down immediately.
+		expect(
+			app.disconnectPubSubSubscribers(
+				({ context, channel, name }) =>
+					context.sessionId === 's3' &&
+					channel === 'room:r2' &&
+					name === 'session.updates'
+			)
+		).toBe(1)
+		expect(app.activePubSubSubscriberCount()).toBe(0)
+		expect(unsubscribeCalls).toEqual(['room:r1', 'room:r2'])
+		await c.return(undefined)
+	})
+
+	test('cancels matching in-flight authFn subscriptions cleanly without leaking subscribers', async () => {
+		const { app } = createSessionApp()
+		let resolveAuth!: (allowed: boolean) => void
+		const slowBus = app.createPubSub({
+			name: 'session.slowAuth',
+			channel: 'room:slow',
+			inputSchema: z.object({}),
+			eventSchema: z.object({ ok: z.boolean() }),
+			authFn: () =>
+				new Promise<boolean>((resolve) => {
+					resolveAuth = resolve
+				})
+		})
+
+		const iterator = await call(
+			slowBus.subscribe,
+			{},
+			{ context: { userId: 'u-slow', sessionId: 's-slow' } }
+		)
+		const pending = iterator.next()
+		await settle()
+
+		expect(
+			app.disconnectPubSubSubscribers(
+				({ context }) => context.userId === 'u-slow'
+			)
+		).toBe(1)
+		// Calling a second time while settling does not double-count.
+		expect(
+			app.disconnectPubSubSubscribers(
+				({ context }) => context.userId === 'u-slow'
+			)
+		).toBe(0)
+
+		expect((await pending).done).toBe(true)
+		resolveAuth(true)
+		await settle()
+		expect(app.activePubSubSubscriberCount()).toBe(0)
+		expect(subscribeCalls).toEqual([])
+	})
+
+	test('skips server-side listen() readers and isolates per instance and throwing predicates', async () => {
+		const { app, updates, warnings } = createSessionApp()
+		const other = createSessionApp()
+
+		const serverStream = await updates.listen({ room: 'server' })
+		const s1 = await call(
+			updates.subscribe,
+			{ room: 'r1' },
+			{ context: { userId: 'boom', sessionId: 's1' } }
+		)
+		const s2 = await call(
+			updates.subscribe,
+			{ room: 'r1' },
+			{ context: { userId: 'target', sessionId: 's2' } }
+		)
+		const nextS1 = s1.next()
+		const nextS2 = s2.next()
+		await settle()
+
+		// Other instance does not see these subscribers.
+		expect(other.app.disconnectPubSubSubscribers(() => true)).toBe(0)
+
+		// Throwing predicate for one subscriber still disconnects later matching subscribers
+		// and never invokes the predicate for the server listen() reader.
+		const seenUserIds: string[] = []
+		const closed = app.disconnectPubSubSubscribers(({ context }) => {
+			seenUserIds.push(context.userId)
+			if (context.userId === 'boom') throw new Error('predicate exploded')
+			return context.userId === 'target'
+		})
+		expect(closed).toBe(1)
+		expect(seenUserIds).toEqual(['boom', 'target'])
+		expect(warnings).toContain('Subscriber predicate failed during disconnect')
+		expect((await nextS2).done).toBe(true)
+
+		// Non-throwing subscriber s1 and serverStream remain active.
+		emit('room:r1', { text: 'for boom' })
+		expect((await nextS1).value).toEqual({ text: 'for boom' })
+		const serverNext = serverStream.next()
+		emit('room:server', { text: 'internal' })
+		expect((await serverNext).value).toEqual({ text: 'internal' })
+
+		// Invalid predicate throws TypeError.
+		expect(() =>
+			app.disconnectPubSubSubscribers(
+				// @ts-expect-error predicate must be a function
+				'not-a-function'
+			)
+		).toThrow('disconnectPubSubSubscribers requires a predicate function')
+
+		expect(app.drainPubSubSubscribers()).toBe(2)
+		await s1.return(undefined)
+		await serverStream.return(undefined)
+	})
+})

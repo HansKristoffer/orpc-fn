@@ -95,6 +95,12 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 				overflowMarker?: (
 					input: z.output<TInputSchema>
 				) => z.output<TEventSchema> | null
+				/**
+				 * End route streams this long after they opened (plus up to 10% jitter),
+				 * overriding `pubsub.maxStreamAgeMs`. Pass `0`, `null`, or `Infinity` to
+				 * disable for this bus.
+				 */
+				maxStreamAgeMs?: number | null
 				tags?: TDef['tag'][]
 				summary?: string
 				description?: string

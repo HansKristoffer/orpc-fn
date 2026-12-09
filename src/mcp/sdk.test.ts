@@ -4,8 +4,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { os, ORPCError } from '@orpc/server'
 import { z } from 'zod'
-import { createFn } from '../index.js'
-import { registerMcpTools } from './sdk.js'
+import { createFn, readFnMeta } from '../index.js'
+import {
+	prepareMcpTools,
+	registerMcpTools,
+	registerPreparedMcpTools
+} from './sdk.js'
 import { quiet } from '../../tests/fixture.js'
 
 test('actual MCP SDK lists, validates, coerces, executes and cancels tools', async () => {
@@ -159,4 +163,126 @@ test('MCP formatError applies to input validation failures too', async () => {
 		await client.close()
 		await server.close()
 	}
+})
+
+test('MCP SDK v1 include filters tools/list per caller and hides excluded tools on tools/call before validation', async () => {
+	const { fn } = createFn({
+		procedures: { public: os.$context<{ role: 'viewer' | 'admin' }>() },
+		default: 'public',
+		tags: ['public', 'staff'],
+		logger: () => quiet
+	})
+	let adminCalls = 0
+	const routes = {
+		ping: fn({
+			name: 'health.ping',
+			tags: ['public'],
+			handler: ({ context }) => `pong:${context.role}`
+		}),
+		deleteUser: fn({
+			name: 'admin.deleteUser',
+			tags: ['staff'],
+			input: z.object({ userId: z.string().min(1) }),
+			handler: () => {
+				adminCalls++
+				return 'deleted'
+			}
+		})
+	}
+	const prepared = prepareMcpTools(routes, { filter: () => true })
+	const contextRequests: string[] = []
+	let currentRole: 'viewer' | 'admin' = 'viewer'
+
+	const server = new Server(
+		{ name: 'test', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const client = new Client({ name: 'test-client', version: '1' })
+	registerPreparedMcpTools(server, prepared, {
+		context: ({ name }) => {
+			contextRequests.push(name)
+			return { role: currentRole }
+		},
+		include: async (tool, context) => {
+			const { tags } = readFnMeta(tool.procedure)
+			return context.role === 'admin' || !tags.includes('staff')
+		}
+	})
+	const [clientTransport, serverTransport] =
+		InMemoryTransport.createLinkedPair()
+	await server.connect(serverTransport)
+	await client.connect(clientTransport)
+	try {
+		// Viewer sees only public tools; context resolved once for tools/list.
+		const viewerList = await client.listTools()
+		expect(viewerList.tools.map((tool) => tool.name)).toEqual(['health-ping'])
+		expect(contextRequests).toEqual(['tools/list'])
+
+		// Viewer calling hidden tool with invalid args gets Unknown tool (no schema leak, handler not run).
+		const hiddenCall = await client.callTool({
+			name: 'admin-deleteuser',
+			arguments: {}
+		})
+		expect(hiddenCall.isError).toBe(true)
+		expect(hiddenCall.content).toEqual([
+			{ type: 'text', text: 'Unknown tool: admin-deleteuser' }
+		])
+		expect(adminCalls).toBe(0)
+
+		// Viewer can call allowed tool.
+		const pingCall = await client.callTool({ name: 'health-ping' })
+		expect(pingCall.isError).toBeUndefined()
+		expect(pingCall.content).toEqual([{ type: 'text', text: 'pong:viewer' }])
+
+		// Admin sees and can call all tools.
+		currentRole = 'admin'
+		const adminList = await client.listTools()
+		expect(adminList.tools.map((tool) => tool.name)).toEqual([
+			'health-ping',
+			'admin-deleteuser'
+		])
+		const adminCall = await client.callTool({
+			name: 'admin-deleteuser',
+			arguments: { userId: 'u1' }
+		})
+		expect(adminCall.isError).toBeUndefined()
+		expect(adminCall.content).toEqual([{ type: 'text', text: 'deleted' }])
+		expect(adminCalls).toBe(1)
+	} finally {
+		await client.close()
+		await server.close()
+	}
+
+	// Omitting include does not invoke options.context during tools/list.
+	let listContextCalls = 0
+	const plainServer = new Server(
+		{ name: 'plain', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const plainClient = new Client({ name: 'plain-client', version: '1' })
+	registerPreparedMcpTools(plainServer, prepared, {
+		context: () => {
+			listContextCalls++
+			return { role: 'viewer' as const }
+		}
+	})
+	const [c2, s2] = InMemoryTransport.createLinkedPair()
+	await plainServer.connect(s2)
+	await plainClient.connect(c2)
+	try {
+		expect((await plainClient.listTools()).tools).toHaveLength(2)
+		expect(listContextCalls).toBe(0)
+	} finally {
+		await plainClient.close()
+		await plainServer.close()
+	}
+
+	// Non-function include throws TypeError eagerly.
+	expect(() =>
+		registerPreparedMcpTools(plainServer, prepared, {
+			context: () => ({ role: 'viewer' as const }),
+			// @ts-expect-error include must be a function
+			include: true
+		})
+	).toThrow('orpc-fn: MCP include must be a function')
 })

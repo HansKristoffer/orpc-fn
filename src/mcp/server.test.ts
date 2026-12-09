@@ -7,7 +7,7 @@ import {
 } from '@modelcontextprotocol/server'
 import { os, ORPCError } from '@orpc/server'
 import { z } from 'zod'
-import { createFn } from '../index.js'
+import { createFn, readFnMeta } from '../index.js'
 import {
 	prepareMcpTools,
 	registerMcpTools,
@@ -135,6 +135,68 @@ test('MCP tools answer expected errors with code and fields, and hide the rest',
 			'item-crash failed unexpectedly. The error was reported.'
 		)
 		expect(reported.map(([, tool]) => tool)).toEqual(['item-crash'])
+	} finally {
+		await client.close()
+		await server.close()
+	}
+})
+
+test('MCP SDK v2 include filters tools/list and tools/call per caller', async () => {
+	const { fn } = createFn({
+		procedures: { public: os.$context<{ isAdmin: boolean }>() },
+		default: 'public',
+		tags: ['public', 'admin'],
+		logger: () => quiet
+	})
+	const routes = {
+		status: fn({
+			name: 'status.get',
+			tags: ['public'],
+			handler: () => 'ok'
+		}),
+		purge: fn({
+			name: 'admin.purge',
+			tags: ['admin'],
+			input: z.object({ confirm: z.literal(true) }),
+			handler: () => 'purged'
+		})
+	}
+	const prepared = prepareMcpTools(routes, { filter: () => true })
+	let isAdmin = false
+	const server = new Server(
+		{ name: 'test', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	registerPreparedMcpTools(server, prepared, {
+		context: () => ({ isAdmin }),
+		include: (tool, context) =>
+			context.isAdmin || !readFnMeta(tool.procedure).tags.includes('admin')
+	})
+	const client = await connect(server)
+	try {
+		expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+			'status-get'
+		])
+		const denied = await client.callTool({
+			name: 'admin-purge',
+			arguments: {}
+		})
+		expect(denied.isError).toBe(true)
+		expect(denied.content).toEqual([
+			{ type: 'text', text: 'Unknown tool: admin-purge' }
+		])
+
+		isAdmin = true
+		expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+			'status-get',
+			'admin-purge'
+		])
+		const allowed = await client.callTool({
+			name: 'admin-purge',
+			arguments: { confirm: true }
+		})
+		expect(allowed.isError).toBeUndefined()
+		expect(allowed.content).toEqual([{ type: 'text', text: 'purged' }])
 	} finally {
 		await client.close()
 		await server.close()

@@ -67,6 +67,7 @@ export const {
 	createPublisher,
 	createRouter,
 	readMeta,
+	disconnectPubSubSubscribers,
 	drainPubSubSubscribers,
 	activePubSubSubscriberCount
 } = createFn({

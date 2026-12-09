@@ -28,7 +28,8 @@ export {
 	type PublisherOptions,
 	type PubSub,
 	type PubSubOptions,
-	type PubSubRuntimeOptions
+	type PubSubRuntimeOptions,
+	type PubSubSubscriberInfo
 } from './pub-sub.js'
 export {
 	type ChangeBusChannel,

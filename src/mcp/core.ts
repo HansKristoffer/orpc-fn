@@ -5,11 +5,14 @@ import {
 } from '@orpc/server'
 import { EMPTY_OBJECT_SCHEMA, objectInputJsonSchema } from '../json-schema.js'
 import { listTools, type McpTool, type ProcedureFilter } from '../mcp.js'
+import { isPromiseLike } from '../stream.js'
 import {
 	callProcedure,
 	type ToolErrorOptions,
 	toolErrorText
 } from '../tool-errors.js'
+
+export type { McpTool }
 
 /** listTools options for an executable server: tool exposure is an explicit choice. */
 export type PrepareMcpToolsOptions = NonNullable<
@@ -30,6 +33,16 @@ export type McpCallOptions<R extends AnyRouter, TResult> = ToolErrorOptions & {
 		name: string
 		signal: AbortSignal
 	}) => InferRouterInitialContext<R> | Promise<InferRouterInitialContext<R>>
+	/**
+	 * Per-caller tool filter, evaluated on `tools/list` (after resolving
+	 * `context` with `{ name: 'tools/list', signal }`) and enforced on
+	 * `tools/call` before input validation. Hidden tools are omitted from
+	 * `tools/list` and answered as `Unknown tool` on `tools/call`.
+	 */
+	include?: (
+		tool: McpTool,
+		context: InferRouterInitialContext<R>
+	) => boolean | Promise<boolean>
 	formatResult?: (value: unknown, tool: McpTool) => TResult | Promise<TResult>
 }
 
@@ -104,8 +117,25 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 	prepared: PreparedMcpTools<R>,
 	options: McpCallOptions<R, TResult>
 ) {
+	const { include } = options
+	if (include !== undefined && typeof include !== 'function')
+		throw new TypeError('orpc-fn: MCP include must be a function')
+
 	return {
-		list: () => ({ tools: [...prepared.descriptions] }),
+		list: async (signal: AbortSignal) => {
+			if (!include) return { tools: [...prepared.descriptions] }
+			signal.throwIfAborted()
+			const context = await options.context({ name: 'tools/list', signal })
+			const tools: ToolDescription[] = []
+			for (let i = 0; i < prepared.tools.length; i++) {
+				signal.throwIfAborted()
+				const allowed = include(prepared.tools[i]!, context)
+				if (isPromiseLike(allowed) ? await allowed : allowed) {
+					tools.push(prepared.descriptions[i]!)
+				}
+			}
+			return { tools }
+		},
 		call: async (
 			name: string,
 			args: Record<string, unknown> | undefined,
@@ -115,6 +145,15 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 			if (!tool) return errorResult(`Unknown tool: ${name}`)
 			try {
 				signal.throwIfAborted()
+				let context: InferRouterInitialContext<R> | undefined
+				if (include) {
+					const resolved = await options.context({ name: tool.name, signal })
+					const allowed = include(tool, resolved)
+					if (!(isPromiseLike(allowed) ? await allowed : allowed)) {
+						return errorResult(`Unknown tool: ${name}`)
+					}
+					context = resolved
+				}
 				const validation = await tool.config.inputSchema?.[
 					'~standard'
 				].validate(args ?? {})
@@ -124,7 +163,9 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 						data: { issues: validation.issues }
 					})
 				}
-				const context = await options.context({ name: tool.name, signal })
+				if (!include) {
+					context = await options.context({ name: tool.name, signal })
+				}
 				const result = await callProcedure(
 					tool.procedure,
 					validation?.value,

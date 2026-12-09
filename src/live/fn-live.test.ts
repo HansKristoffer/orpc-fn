@@ -5,7 +5,14 @@ import type {
 } from '@orpc/server'
 import { z } from 'zod'
 import { call, ORPCError } from '@orpc/server'
-import { createRouter, fnLive, transport, user } from '../../tests/fixture.js'
+import {
+	activePubSubSubscriberCount,
+	createRouter,
+	disconnectPubSubSubscribers,
+	fnLive,
+	transport,
+	user
+} from '../../tests/fixture.js'
 import { fnLivePatch } from './fn-live.js'
 
 type AsyncIterableItem<T> = T extends AsyncIterable<infer U> ? U : never
@@ -412,5 +419,307 @@ describe('live updates repeat the route guards', () => {
 				live: { eventSchema, channel: 'guarded:bad', rerunGuards: 'sometimes' }
 			})
 		).toThrow('live.rerunGuards must be a boolean')
+	})
+})
+
+describe('fnLive reauthorization and targeted disconnect', () => {
+	const Count = z.object({ count: z.number() })
+	const Patch = z.object({ delta: z.number() })
+	const event = {
+		organizationId: 'org-1',
+		itemId: 'i1',
+		kind: 'updated' as const
+	}
+
+	test('defaults to re-running function authFn before fnLivePatch updates and stops before shouldUpdate/transformerFn', async () => {
+		let allowed = true
+		let shouldUpdateCalls = 0
+		let transformerCalls = 0
+		const live = fnLive({
+			name: 'test.reauthDefaultPatch',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: 0 }),
+			live: {
+				eventSchema,
+				channel: 'reauth:defaultPatch',
+				authFn: () => allowed,
+				stateSchema: Count,
+				emitSchema: Patch,
+				shouldUpdate: () => {
+					shouldUpdateCalls++
+					return true
+				},
+				transformerFn: ({ previous }) => {
+					transformerCalls++
+					return fnLivePatch({ count: previous.count + 1 }, { delta: 1 })
+				}
+			}
+		})
+
+		const stream = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: user() } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream.next()).value).toEqual({ count: 0 })
+
+		await live.publish(event)
+		expect((await stream.next()).value).toEqual({ delta: 1 })
+		expect(shouldUpdateCalls).toBe(1)
+		expect(transformerCalls).toBe(1)
+
+		allowed = false
+		await live.publish(event)
+		await expect(stream.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		expect(shouldUpdateCalls).toBe(1)
+		expect(transformerCalls).toBe(1)
+		expect(transport.listenerCount('reauth:defaultPatch')).toBe(0)
+	})
+
+	test('defaults to re-running function authFn before rerun updates without invoking handler again', async () => {
+		let allowed = true
+		let handlerCalls = 0
+		const live = fnLive({
+			name: 'test.reauthDefaultRerun',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: ++handlerCalls }),
+			live: {
+				eventSchema,
+				channel: 'reauth:defaultRerun',
+				authFn: async () => allowed
+			}
+		})
+
+		const stream = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: user() } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream.next()).value).toEqual({ count: 1 })
+
+		allowed = false
+		await live.publish(event)
+		await expect(stream.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		expect(handlerCalls).toBe(1)
+		expect(transport.listenerCount('reauth:defaultRerun')).toBe(0)
+	})
+
+	test('reauthorize: true re-runs authFn and propagates custom ORPCError', async () => {
+		let revoked = false
+		const live = fnLive({
+			name: 'test.reauthTrue',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: 0 }),
+			live: {
+				eventSchema,
+				channel: 'reauth:true',
+				authFn: () => {
+					if (revoked)
+						throw new ORPCError('FORBIDDEN', { message: 'Access revoked' })
+					return true
+				},
+				reauthorize: true,
+				stateSchema: Count,
+				transformerFn: ({ previous }) => ({ count: previous.count + 1 })
+			}
+		})
+
+		const stream = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: user() } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream.next()).value).toEqual({ count: 0 })
+
+		revoked = true
+		await live.publish(event)
+		await expect(stream.next()).rejects.toMatchObject({
+			code: 'FORBIDDEN',
+			message: 'Access revoked'
+		})
+		expect(transport.listenerCount('reauth:true')).toBe(0)
+	})
+
+	test('reauthorize: false opts out of re-running authFn before updates', async () => {
+		let allowed = true
+		let authCalls = 0
+		const live = fnLive({
+			name: 'test.reauthFalse',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: 0 }),
+			live: {
+				eventSchema,
+				channel: 'reauth:false',
+				authFn: () => {
+					authCalls++
+					return allowed
+				},
+				reauthorize: false,
+				stateSchema: Count,
+				transformerFn: ({ previous }) => ({ count: previous.count + 1 })
+			}
+		})
+
+		const stream = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: user() } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream.next()).value).toEqual({ count: 0 })
+		expect(authCalls).toBe(1)
+
+		allowed = false
+		await live.publish(event)
+		expect((await stream.next()).value).toEqual({ count: 1 })
+		expect(authCalls).toBe(1)
+		await stream.return(undefined)
+	})
+
+	test('custom reauthorize function runs instead of double-running authFn', async () => {
+		let authCalls = 0
+		let reauthCalls = 0
+		let keepAlive = true
+		const live = fnLive({
+			name: 'test.reauthCustom',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: 0 }),
+			live: {
+				eventSchema,
+				channel: 'reauth:custom',
+				authFn: () => {
+					authCalls++
+					return true
+				},
+				reauthorize: () => {
+					reauthCalls++
+					return keepAlive
+				},
+				stateSchema: Count,
+				transformerFn: ({ previous }) => ({ count: previous.count + 1 })
+			}
+		})
+
+		const stream = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: user() } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream.next()).value).toEqual({ count: 0 })
+		expect(authCalls).toBe(1)
+		expect(reauthCalls).toBe(0)
+
+		await live.publish(event)
+		expect((await stream.next()).value).toEqual({ count: 1 })
+		expect(authCalls).toBe(1)
+		expect(reauthCalls).toBe(1)
+
+		keepAlive = false
+		await live.publish(event)
+		await expect(stream.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		expect(authCalls).toBe(1)
+		expect(reauthCalls).toBe(2)
+	})
+
+	test('validates live.reauthorize at route definition time', () => {
+		expect(() =>
+			fnLive({
+				name: 'test.reauthTrueNoAuth',
+				input: z.object({}),
+				output: Count,
+				handler: () => ({ count: 0 }),
+				live: {
+					eventSchema,
+					channel: 'reauth:bad1',
+					reauthorize: true
+				}
+			})
+		).toThrow('live.reauthorize: true requires a function live.authFn')
+
+		expect(() =>
+			fnLive({
+				name: 'test.reauthTrueAuthTrue',
+				input: z.object({}),
+				output: Count,
+				handler: () => ({ count: 0 }),
+				live: {
+					eventSchema,
+					channel: 'reauth:bad2',
+					authFn: true,
+					reauthorize: true
+				}
+			})
+		).toThrow('live.reauthorize: true requires a function live.authFn')
+
+		expect(() =>
+			fnLive({
+				name: 'test.reauthInvalid',
+				input: z.object({}),
+				handler: () => ({ count: 0 }),
+				live: {
+					eventSchema,
+					channel: 'reauth:bad3',
+					// @ts-expect-error function or boolean
+					reauthorize: 'always'
+				}
+			})
+		).toThrow('live.reauthorize must be a function or boolean')
+	})
+
+	test('disconnectPubSubSubscribers terminates parked fnLive streams for a target user immediately', async () => {
+		const beforeCount = activePubSubSubscriberCount()
+		const live = fnLive({
+			name: 'test.liveDisconnect',
+			input: z.object({}),
+			output: Count,
+			handler: () => ({ count: 0 }),
+			live: {
+				eventSchema,
+				channel: 'live:disconnect',
+				stateSchema: Count,
+				transformerFn: ({ previous }) => ({ count: previous.count + 1 })
+			}
+		})
+
+		const u1 = user({ id: 'live-user-1' })
+		const u2 = user({ id: 'live-user-2' })
+		const stream1 = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: u1 } }
+		)) as AsyncGenerator<unknown>
+		const stream2 = (await call(
+			live.subscribe,
+			{},
+			{ context: { user: u2 } }
+		)) as AsyncGenerator<unknown>
+		expect((await stream1.next()).value).toEqual({ count: 0 })
+		expect((await stream2.next()).value).toEqual({ count: 0 })
+		expect(activePubSubSubscriberCount()).toBe(beforeCount + 2)
+
+		// Both streams are idle with no event published; disconnect u1 immediately.
+		const pending1 = stream1.next()
+		const pending2 = stream2.next()
+		expect(
+			disconnectPubSubSubscribers(
+				({ context, name }) =>
+					context.user?.id === 'live-user-1' &&
+					name === 'test.liveDisconnect.live'
+			)
+		).toBe(1)
+		expect((await pending1).done).toBe(true)
+		expect(activePubSubSubscriberCount()).toBe(beforeCount + 1)
+
+		// u2 continues receiving updates untouched.
+		await live.publish(event)
+		expect((await pending2).value).toEqual({ count: 1 })
+
+		await stream2.return(undefined)
+		expect(activePubSubSubscriberCount()).toBe(beforeCount)
+		expect(transport.listenerCount('live:disconnect')).toBe(0)
 	})
 })
