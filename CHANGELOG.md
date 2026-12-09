@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.15.1...v0.16.0) (2026-12-09)
+
+
+### Features
+
+* **live,mcp:** harden live stream authorization and add per-caller MCP tool filtering ([#55](https://github.com/HansKristoffer/orpc-fn/issues/55)) ([dbc7ae8](https://github.com/HansKristoffer/orpc-fn/commit/dbc7ae8a8b87a9180ef0fa804aa4fad34276bc6b))
+
 ## [0.15.1](https://github.com/HansKristoffer/orpc-fn/compare/v0.15.0...v0.15.1) (2026-12-06)
 
 
