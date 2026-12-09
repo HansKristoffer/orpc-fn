@@ -1,6 +1,7 @@
 import {
 	type AnyProcedure,
 	call,
+	ORPCError,
 	type Procedure,
 	type Schema
 } from '@orpc/server'
@@ -51,6 +52,10 @@ type SourceEvents<TSources> = {
 
 const DEFAULT_MAX_QUEUE_SIZE = 1000
 
+function isForbiddenError(error: unknown): boolean {
+	return error instanceof ORPCError && error.code === 'FORBIDDEN'
+}
+
 /**
  * Fans several change streams into one stream of `{ domain }` events, so a
  * client keeps one connection and invalidates queries per domain. Use it as
@@ -75,8 +80,10 @@ const DEFAULT_MAX_QUEUE_SIZE = 1000
  * Each source is called with `{}`, the caller's context and a signal of its
  * own. Events that queue up while the consumer is busy collapse when equal.
  * When one source ends, the stream ends (a deploy drain); when one throws,
- * the stream throws. Either way every source is closed and the client
- * reconnects, which recreates them all.
+ * the stream throws (unless `skipForbidden: true` and the error is
+ * `ORPCError('FORBIDDEN')`, in which case that source is skipped and the
+ * stream ends only if every source is skipped). Either way every remaining
+ * source is closed and the client reconnects, which recreates them all.
  */
 export async function* invalidationStream<
 	TContext,
@@ -97,6 +104,13 @@ export async function* invalidationStream<
 	}
 	/** Maximum distinct queued events before dropping the oldest (default 1000). */
 	maxQueueSize?: number
+	/**
+	 * Skip sources that reject with `ORPCError('FORBIDDEN')` (guards, `authFn`,
+	 * middleware) instead of failing the stream. Other errors (`UNAUTHORIZED`,
+	 * unexpected failures) still fail fast. Ends the stream if every source is
+	 * skipped. Default: `false`.
+	 */
+	skipForbidden?: boolean
 }): AsyncGenerator<
 	InvalidationEvent<SourceEvents<TSources>, TExtras>,
 	void,
@@ -107,6 +121,12 @@ export async function* invalidationStream<
 		options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE,
 		'maxQueueSize'
 	)
+	const skipForbidden = options.skipForbidden ?? false
+	if (typeof skipForbidden !== 'boolean')
+		throw new TypeError('orpc-fn: skipForbidden must be a boolean')
+	const entries = Object.entries(options.sources)
+	if (entries.length === 0) return
+
 	const controller = new AbortController()
 	const abort = () => controller.abort()
 	if (options.signal?.aborted) abort()
@@ -117,6 +137,7 @@ export async function* invalidationStream<
 	let wake: (() => void) | undefined
 	let ended = false
 	let failure: { error: unknown } | undefined
+	let activeSources = entries.length
 	const stop = (error?: { error: unknown }) => {
 		if (ended) return
 		ended = true
@@ -157,13 +178,15 @@ export async function* invalidationStream<
 				wake?.()
 			}
 		} catch (error) {
+			if (skipForbidden && isForbiddenError(error)) {
+				if (--activeSources === 0) stop()
+				return
+			}
 			stop({ error })
 		} finally {
 			await iterator?.return?.().catch(() => {})
 		}
 	}
-	const entries = Object.entries(options.sources)
-	if (entries.length === 0) return
 	const pumps = entries.map(([domain, procedure]) =>
 		pump(domain, procedure as AnyProcedure)
 	)

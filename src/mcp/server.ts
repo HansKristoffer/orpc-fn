@@ -10,6 +10,7 @@ import {
 
 export {
 	formatMcpResult,
+	type McpTool,
 	prepareMcpTools,
 	type PreparedMcpTools
 } from './core.js'
@@ -44,7 +45,9 @@ export function registerPreparedMcpTools<R extends AnyRouter>(
 	options: RegisterPreparedMcpToolsOptions<R>
 ): readonly string[] {
 	const handlers = createToolHandlers(tools, options)
-	server.setRequestHandler('tools/list', handlers.list)
+	server.setRequestHandler('tools/list', (_request, ctx) =>
+		handlers.list(ctx.mcpReq.signal)
+	)
 	server.setRequestHandler('tools/call', (request, ctx) =>
 		handlers.call(
 			request.params.name,

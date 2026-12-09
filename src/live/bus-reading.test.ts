@@ -142,16 +142,201 @@ describe('pub/sub access', () => {
 })
 
 describe('live runtime lifecycle', () => {
-	test('maxStreamAgeMs ends a route stream cleanly', async () => {
-		const { bus } = setup({ maxStreamAgeMs: 1 })
-		const stream = await call(
-			bus.subscribe,
-			{ docId: 'a' },
-			{ context: { userId: 'owner' } }
-		)
+	test('maxStreamAgeMs ends a route stream cleanly and revoked authFn fails on reconnect', async () => {
+		let allowed = true
+		const transport = memoryTransport()
+		const factory = createFn({
+			procedures: { public: os.$context<{ userId?: string }>() },
+			default: 'public',
+			logger: () => quiet,
+			pubsub: { transport, maxStreamAgeMs: 1 }
+		})
+		const bus = factory.createPubSub({
+			name: 'doc.reconnect',
+			authFn: () => allowed,
+			channel: 'doc:reconnect',
+			inputSchema: z.object({}),
+			eventSchema
+		})
+		const stream = await call(bus.subscribe, {}, { context: { userId: 'u1' } })
 		const received: unknown[] = []
 		for await (const event of stream) received.push(event)
 		expect(received).toEqual([])
+		expect(transport.listenerCount('doc:reconnect')).toBe(0)
+
+		allowed = false
+		const reconnect = await call(
+			bus.subscribe,
+			{},
+			{ context: { userId: 'u1' } }
+		)
+		await expect(reconnect.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+	})
+
+	test('maxStreamAgeMs defaults to 30 minutes, supports opt-outs, per-definition overrides, 32-bit clamping, and validates inputs', async () => {
+		// Distinct initializationTimeoutMs so we can separate init timers from stream-age timers.
+		const INIT_TIMEOUT = 12_345
+		const ageDelays: number[] = []
+		const realSetTimeout = globalThis.setTimeout
+		globalThis.setTimeout = ((
+			fn: (...args: unknown[]) => void,
+			ms?: number,
+			...args: unknown[]
+		) => {
+			if (ms !== INIT_TIMEOUT) ageDelays.push(ms ?? 0)
+			return realSetTimeout(fn, ms, ...args)
+		}) as typeof setTimeout
+
+		try {
+			// Default factory (maxStreamAgeMs omitted) schedules a ~30 minute timer for route streams, none for listen().
+			const { bus } = setup({ initializationTimeoutMs: INIT_TIMEOUT })
+			const serverStream = await bus.listen({ docId: 'srv' })
+			expect(ageDelays).toEqual([])
+			await serverStream.return(undefined)
+
+			const defaultAbort = new AbortController()
+			const defaultStream = await call(
+				bus.subscribe,
+				{ docId: 'def' },
+				{ context: { userId: 'owner' }, signal: defaultAbort.signal }
+			)
+			const pending = defaultStream.next()
+			while (ageDelays.length === 0) await Promise.resolve()
+			expect(ageDelays[0]).toBeGreaterThanOrEqual(30 * 60 * 1000)
+			expect(ageDelays[0]).toBeLessThanOrEqual(30 * 60 * 1000 * 1.1)
+			defaultAbort.abort()
+			await pending
+
+			// Factory opt-outs: 0, null, Infinity disable the age timer.
+			for (const disabled of [0, null, Number.POSITIVE_INFINITY] as const) {
+				ageDelays.length = 0
+				const { bus: optOutBus } = setup({
+					initializationTimeoutMs: INIT_TIMEOUT,
+					maxStreamAgeMs: disabled
+				})
+				const s = await call(
+					optOutBus.subscribe,
+					{ docId: 'opt' },
+					{ context: { userId: 'owner' } }
+				)
+				const next = s.next()
+				await optOutBus.publish({ docId: 'opt', n: 1 })
+				expect((await next).value).toEqual({ docId: 'opt', n: 1 })
+				expect(ageDelays).toEqual([])
+				await s.return(undefined)
+			}
+
+			// Large values are clamped to max 32-bit signed int so setTimeout never overflows to 1ms.
+			ageDelays.length = 0
+			const { bus: largeBus } = setup({
+				initializationTimeoutMs: INIT_TIMEOUT,
+				maxStreamAgeMs: 2_000_000_000
+			})
+			const largeAbort = new AbortController()
+			const largeStream = await call(
+				largeBus.subscribe,
+				{ docId: 'big' },
+				{ context: { userId: 'owner' }, signal: largeAbort.signal }
+			)
+			const largeNext = largeStream.next()
+			while (ageDelays.length === 0) await Promise.resolve()
+			expect(ageDelays[0]).toBeLessThanOrEqual(2_147_483_647)
+			expect(ageDelays[0]).toBeGreaterThanOrEqual(2_000_000_000)
+			largeAbort.abort()
+			await largeNext
+
+			// Per-definition opt-out overrides a short factory maxStreamAgeMs.
+			ageDelays.length = 0
+			const { factory: shortFactory, transport: shortTransport } = setup({
+				initializationTimeoutMs: INIT_TIMEOUT,
+				maxStreamAgeMs: 1
+			})
+			const longLived = shortFactory.createPubSub({
+				name: 'doc.noAge',
+				authFn: true,
+				channel: 'doc:noAge',
+				inputSchema: z.object({}),
+				eventSchema,
+				maxStreamAgeMs: null
+			})
+			const noAgeStream = await call(longLived.subscribe, {}, { context: {} })
+			const noAgeNext = noAgeStream.next()
+			while (shortTransport.listenerCount('doc:noAge') === 0)
+				await Promise.resolve()
+			await longLived.publish({ docId: 'x', n: 1 })
+			expect((await noAgeNext).value).toEqual({ docId: 'x', n: 1 })
+			expect(ageDelays).toEqual([])
+			await noAgeStream.return(undefined)
+		} finally {
+			globalThis.setTimeout = realSetTimeout
+		}
+
+		// Per-definition short maxStreamAgeMs overrides factory opt-out on createPubSub, fnLive, and defineScopedChangeBus.
+		const { factory: disabledFactory } = setup({ maxStreamAgeMs: null })
+		const shortPubSub = disabledFactory.createPubSub({
+			name: 'doc.shortPubSub',
+			authFn: true,
+			channel: 'doc:shortPubSub',
+			inputSchema: z.object({}),
+			eventSchema,
+			maxStreamAgeMs: 1
+		})
+		const pubSubStream = await call(shortPubSub.subscribe, {}, { context: {} })
+		expect((await pubSubStream.next()).done).toBe(true)
+
+		const shortLive = disabledFactory.fnLive({
+			name: 'doc.shortLive',
+			input: z.object({}),
+			handler: () => ({ ok: true }),
+			live: {
+				eventSchema,
+				channel: 'doc:shortLive',
+				maxStreamAgeMs: 1
+			}
+		})
+		const liveStream = await call(shortLive.subscribe, {}, { context: {} })
+		expect((await liveStream.next()).value).toEqual({ ok: true })
+		expect((await liveStream.next()).done).toBe(true)
+
+		const defineBus = defineScopedChangeBus(disabledFactory.createPubSub, {
+			subscribe: () => 'org-1',
+			publish: (event: { docId: string }) => event.docId
+		})
+		const shortScoped = defineBus({
+			name: 'doc.shortScoped',
+			prefix: 'scoped:short',
+			eventSchema,
+			maxStreamAgeMs: 1
+		})
+		const scopedStream = await call(shortScoped.subscribe, {}, { context: {} })
+		expect((await scopedStream.next()).done).toBe(true)
+
+		// Invalid values throw RangeError eagerly at factory or definition time.
+		for (const bad of [-1, 1.5, Number.NaN, Number.NEGATIVE_INFINITY]) {
+			expect(() => setup({ maxStreamAgeMs: bad })).toThrow(RangeError)
+			expect(() =>
+				disabledFactory.createPubSub({
+					name: 'doc.badAge',
+					authFn: true,
+					channel: 'doc:badAge',
+					inputSchema: z.object({}),
+					eventSchema,
+					maxStreamAgeMs: bad
+				})
+			).toThrow(RangeError)
+			expect(() =>
+				disabledFactory.fnLive({
+					name: 'doc.badLiveAge',
+					input: z.object({}),
+					handler: () => ({}),
+					live: {
+						eventSchema,
+						channel: 'doc:badLiveAge',
+						maxStreamAgeMs: bad
+					}
+				})
+			).toThrow(RangeError)
+		}
 	})
 
 	test('a staggered drain closes every stream and resolves with the count', async () => {

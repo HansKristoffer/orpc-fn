@@ -170,6 +170,12 @@ export type PubSubOptions<
 		overflowMarker?: (
 			input: z.output<TInputSchema>
 		) => z.output<TEventSchema> | null
+		/**
+		 * End route streams this long after they opened (plus up to 10% jitter),
+		 * overriding `pubsub.maxStreamAgeMs`. Pass `0`, `null`, or `Infinity` to
+		 * disable for this bus.
+		 */
+		maxStreamAgeMs?: number | null
 		tags?: TDef['tag'][]
 		summary?: string
 		description?: string
@@ -270,6 +276,13 @@ export type CreatePublisher = <TEventSchema extends ZodType>(
 	options: PublisherOptions<TEventSchema>
 ) => Publisher<TEventSchema>
 
+/** Metadata for an open route subscription, passed to `disconnectPubSubSubscribers`. */
+export type PubSubSubscriberInfo<TContext = unknown> = {
+	readonly context: TContext
+	readonly channel: string
+	readonly name: string
+}
+
 export type PubSubRuntimeOptions = {
 	/** Queue depths, drops, successful reconnects and parse failures. */
 	onMetric?: (event: PubSubMetric) => void
@@ -300,9 +313,11 @@ export type PubSubRuntimeOptions = {
 	/**
 	 * End route streams this long after they opened (plus up to 10% jitter),
 	 * so a client reconnects and its context, and with it its authorization,
-	 * is built again. The client helpers reconnect on their own. Default: never.
+	 * is built again. The client helpers reconnect on their own.
+	 * Default: 30 minutes (`30 * 60 * 1000`). Pass `0`, `null`, or `Infinity`
+	 * to disable.
 	 */
-	maxStreamAgeMs?: number
+	maxStreamAgeMs?: number | null
 }
 
 /** @internal */
@@ -555,6 +570,18 @@ export function createSubscriberDelivery<T>(options: {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const DEFAULT_MAX_QUEUE_SIZE = 1000
+const DEFAULT_MAX_STREAM_AGE_MS = 30 * 60 * 1000
+const MAX_TIMEOUT_MS = 2_147_483_647
+
+function resolveMaxStreamAge(
+	value: number | null | undefined,
+	fallback: number | undefined
+): number | undefined {
+	if (value === undefined) return fallback
+	if (value === null || value === 0 || value === Number.POSITIVE_INFINITY)
+		return undefined
+	return positiveInteger(value, 'maxStreamAgeMs')
+}
 
 // Exponential resubscribe backoff with jitter so reconnecting subscribers don't stampede the broker.
 const RESUBSCRIBE_BASE_DELAY_MS = 1000
@@ -610,6 +637,7 @@ export type ChannelOptions = PublisherConfig &
 		filterFn?: FilterFn<Input, unknown>
 		authFn?: AuthFn<Input, unknown>
 		overflowMarker?: (input: Input) => unknown
+		maxStreamAgeMs?: number | null
 	}
 
 type OpenOptions = {
@@ -681,6 +709,30 @@ export async function* streamSubscription(
 	}
 }
 
+async function* emptyAsyncGenerator(): AsyncGenerator<never, void, unknown> {}
+
+function closedSubscription(): LiveSubscription {
+	return {
+		events: emptyAsyncGenerator(),
+		close: () => {},
+		isClosed: () => true
+	}
+}
+
+type ActiveSubscriber = {
+	stop: () => void
+	server: boolean
+	info: PubSubSubscriberInfo
+}
+
+type OpeningSubscriber = {
+	stop: () => void
+	server: boolean
+	activated: boolean
+	disconnected: boolean
+	info: PubSubSubscriberInfo | undefined
+}
+
 /** @internal */
 export function createLiveRuntime(options: LiveRuntimeOptions) {
 	const { tracing, createLogger } = options
@@ -688,13 +740,13 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 	let terminated = false
 	let shutdownPromise: Promise<void> | undefined
 	const releases = new Set<Promise<void>>()
-	// Opens still in flight, with the function that stops their initialization.
-	const opening = new Map<Promise<LiveSubscription>, () => void>()
-	// Deploy drain: every open subscription registers its close here. On
-	// SIGTERM the app ends them deliberately instead of letting the socket die
-	// with the process: the generator returns, oRPC closes the SSE response and
-	// the client's backoff reconnects to the new deployment.
-	const activeSubscriberCleanups = new Set<() => void>()
+	// Opens still in flight, with the handle that stops their initialization.
+	const opening = new Map<Promise<LiveSubscription>, OpeningSubscriber>()
+	// Deploy drain and targeted disconnect: every open subscription registers
+	// its close and metadata here. On SIGTERM or revocation the app ends them
+	// deliberately instead of letting the socket linger: the generator returns,
+	// oRPC closes the SSE response and clients reconnect with fresh auth.
+	const activeSubscribers = new Set<ActiveSubscriber>()
 	const defaultMaxQueue = positiveInteger(
 		options.pubsub?.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE,
 		'maxQueueSize'
@@ -711,10 +763,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		options.pubsub?.initializationTimeoutMs ?? 10000,
 		'initializationTimeoutMs'
 	)
-	const maxStreamAge =
-		options.pubsub?.maxStreamAgeMs === undefined
-			? undefined
-			: positiveInteger(options.pubsub.maxStreamAgeMs, 'maxStreamAgeMs')
+	const defaultMaxStreamAge = resolveMaxStreamAge(
+		options.pubsub?.maxStreamAgeMs,
+		DEFAULT_MAX_STREAM_AGE_MS
+	)
 	const onMetric = options.pubsub?.onMetric
 	const onDropGlobal = options.pubsub?.onDrop
 
@@ -1123,6 +1175,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			channelOptions.maxReplaySize ?? defaultMaxReplay,
 			'maxReplaySize'
 		)
+		const maxStreamAge = resolveMaxStreamAge(
+			channelOptions.maxStreamAgeMs,
+			defaultMaxStreamAge
+		)
 		const parseEvent = createZodParser(eventSchema)
 		const addLocalSubscriber = createChannelHubs({
 			parseEvent,
@@ -1138,12 +1194,19 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				recoverGaps = false,
 				server = false
 			}: OpenOptions,
-			initializing: AbortController
+			initializing: AbortController,
+			openingEntry: OpeningSubscriber
 		): Promise<LiveSubscription> => {
 			assertOpen()
 			signal?.throwIfAborted()
 			requireTransport()
 			const channelName = getChannelName(input, context)
+			const info: PubSubSubscriberInfo = {
+				context,
+				channel: channelName,
+				name
+			}
+			openingEntry.info = info
 			const startTime = performance.now()
 			const span = tracing.startSpan(`${name}:subscribe`, 'SERVER', {
 				'pubsub.channel': channelName,
@@ -1168,9 +1231,17 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						})
 					}
 				} catch (error) {
+					if (openingEntry.disconnected) {
+						tracing.end(span)
+						return closedSubscription()
+					}
 					tracing.end(span, error)
 					throw error
 				}
+			}
+			if (openingEntry.disconnected) {
+				tracing.end(span)
+				return closedSubscription()
 			}
 
 			subscriberLogger.debug('pubsub.subscribing', { channel: channelName })
@@ -1256,7 +1327,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				clearTimeout(ageTimer)
 				initializing.abort(error[0] ?? new Error('Subscription closed'))
 				delivery.close(error[0])
-				activeSubscriberCleanups.delete(stop)
+				activeSubscribers.delete(subscriber)
 				signal?.removeEventListener('abort', stop)
 				local.remove()
 				const durationMs = performance.now() - startTime
@@ -1272,17 +1343,23 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				})
 			}
 			const stop = () => close()
+			const subscriber: ActiveSubscriber = { stop, server, info }
 			const local = addLocalSubscriber(channelName, {
 				isActive: () => !closed,
 				push,
 				gap,
 				fail: (error) => close(error)
 			})
-			activeSubscriberCleanups.add(stop)
+			openingEntry.activated = true
+			activeSubscribers.add(subscriber)
 			signal?.addEventListener('abort', stop)
-			if (signal?.aborted) close()
+			if (signal?.aborted || initializing.signal.aborted) close()
 			if (maxStreamAge !== undefined && !server && !closed) {
-				ageTimer = setTimeout(stop, maxStreamAge * (1 + Math.random() * 0.1))
+				const delayMs = Math.min(
+					MAX_TIMEOUT_MS,
+					maxStreamAge * (1 + Math.random() * 0.1)
+				)
+				ageTimer = setTimeout(stop, delayMs)
 				;(ageTimer as { unref?: () => void }).unref?.()
 			}
 
@@ -1402,14 +1479,21 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 
 		const open: Channel['open'] = (params) => {
 			const initializing = new AbortController()
-			const { signal } = params
+			const { signal, server = false } = params
 			const stopInitializing = () =>
 				initializing.abort(
 					signal?.reason ?? new Error('Subscription initialization stopped')
 				)
 			signal?.addEventListener('abort', stopInitializing, { once: true })
-			const task = openInternal(params, initializing)
-			opening.set(task, stopInitializing)
+			const openingEntry: OpeningSubscriber = {
+				stop: stopInitializing,
+				server,
+				activated: false,
+				disconnected: false,
+				info: undefined
+			}
+			const task = openInternal(params, initializing, openingEntry)
+			opening.set(task, openingEntry)
 			const settle = () => {
 				opening.delete(task)
 				signal?.removeEventListener('abort', stopInitializing)
@@ -1459,6 +1543,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			maxQueueSize: _maxQueueSize,
 			maxIngressSize: _maxIngressSize,
 			maxReplaySize: _maxReplaySize,
+			maxStreamAgeMs: _maxStreamAgeMs,
 			...routeOptions
 		} = pubsubOptions
 		const subscribe = options.fn({
@@ -1518,9 +1603,8 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		shutdown: () => {
 			if (shutdownPromise) return shutdownPromise
 			terminated = true
-			for (const stopInitializing of [...opening.values()])
-				safely(stopInitializing)
-			for (const cleanup of [...activeSubscriberCleanups]) safely(cleanup)
+			for (const entry of [...opening.values()]) safely(entry.stop)
+			for (const subscriber of [...activeSubscribers]) safely(subscriber.stop)
 			shutdownPromise = (async () => {
 				await Promise.allSettled([...opening.keys()])
 				await Promise.all([...releases])
@@ -1531,12 +1615,72 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 		createPubSub,
 		createPublisher,
 		/** Open subscriptions of this instance (drain progress, gauges). */
-		activePubSubSubscriberCount: () => activeSubscriberCleanups.size,
+		activePubSubSubscriberCount: () => activeSubscribers.size,
+		/** End open route subscriptions matching `predicate`; returns how many were closed. */
+		disconnectPubSubSubscribers: (
+			predicate: (subscriber: PubSubSubscriberInfo) => boolean
+		): number => {
+			if (typeof predicate !== 'function')
+				throw new TypeError(
+					'orpc-fn: disconnectPubSubSubscribers requires a predicate function'
+				)
+			let closedCount = 0
+			for (const subscriber of [...activeSubscribers]) {
+				if (subscriber.server || !activeSubscribers.has(subscriber)) continue
+				let matched = false
+				try {
+					matched = Boolean(predicate(subscriber.info))
+				} catch (error) {
+					logger.warn('Subscriber predicate failed during disconnect', {
+						error: errorMessageOf(error)
+					})
+					continue
+				}
+				if (!matched || !activeSubscribers.has(subscriber)) continue
+				try {
+					subscriber.stop()
+					closedCount++
+				} catch (error) {
+					logger.warn('Subscriber cleanup failed during disconnect', {
+						error: errorMessageOf(error)
+					})
+				}
+			}
+			for (const entry of [...opening.values()]) {
+				if (
+					entry.activated ||
+					entry.disconnected ||
+					entry.server ||
+					!entry.info
+				)
+					continue
+				let matched = false
+				try {
+					matched = Boolean(predicate(entry.info))
+				} catch (error) {
+					logger.warn('Subscriber predicate failed during disconnect', {
+						error: errorMessageOf(error)
+					})
+					continue
+				}
+				if (!matched || entry.activated || entry.disconnected) continue
+				entry.disconnected = true
+				try {
+					entry.stop()
+					closedCount++
+				} catch (error) {
+					logger.warn('Subscriber cleanup failed during disconnect', {
+						error: errorMessageOf(error)
+					})
+				}
+			}
+			return closedCount
+		},
 		/** End every open subscription; returns how many were closed. */
 		drainPubSubSubscribers: (drain?: {
 			overMs: number
 		}): number | Promise<number> => {
-			const cleanups = [...activeSubscriberCleanups]
+			const subscribers = [...activeSubscribers]
 			const run = (cleanup: () => void) => {
 				try {
 					cleanup()
@@ -1548,26 +1692,26 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				}
 			}
 			if (drain === undefined) {
-				activeSubscriberCleanups.clear()
-				for (const cleanup of cleanups) run(cleanup)
-				return cleanups.length
+				activeSubscribers.clear()
+				for (const subscriber of subscribers) run(subscriber.stop)
+				return subscribers.length
 			}
 			const { overMs } = drain
 			nonNegative(overMs, 'overMs')
-			const step = overMs / Math.max(1, cleanups.length - 1)
+			const step = overMs / Math.max(1, subscribers.length - 1)
 			return (async () => {
 				let closedCount = 0
-				for (const cleanup of cleanups) {
+				for (const subscriber of subscribers) {
 					if (terminated) break
-					if (!activeSubscriberCleanups.has(cleanup)) continue
+					if (!activeSubscribers.has(subscriber)) continue
 					if (closedCount > 0) {
 						await new Promise<void>((resolve) => {
 							const timer = setTimeout(resolve, step)
 							;(timer as { unref?: () => void }).unref?.()
 						})
-						if (terminated || !activeSubscriberCleanups.has(cleanup)) continue
+						if (terminated || !activeSubscribers.has(subscriber)) continue
 					}
-					run(cleanup)
+					run(subscriber.stop)
 					closedCount++
 				}
 				return closedCount

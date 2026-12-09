@@ -93,8 +93,14 @@ export type FnLiveConfig<
 		 * initial authorization.
 		 */
 		rerunGuards?: boolean
-		/** An extra access check before each update, after the guards. */
-		reauthorize?: AuthFn<TInput, FnContext<TDef, TKey>>
+		/**
+		 * An extra access check before each update, after the guards.
+		 * - Omitted or `true`: re-runs `authFn` when `authFn` is a function
+		 *   (`reauthorize: true` requires a function `authFn`).
+		 * - `false`: skip re-running `authFn` before updates.
+		 * - Function: run this check before each update instead of `authFn`.
+		 */
+		reauthorize?: AuthFn<TInput, FnContext<TDef, TKey>> | false
 		eventSchema: TEventSchema
 		channel: ChannelDefinition<
 			TInput,
@@ -129,6 +135,12 @@ export type FnLiveConfig<
 		skipUnchanged?: boolean
 		/** Maximum events collected in one coalescing batch (default 1000). */
 		maxBatchSize?: number
+		/**
+		 * End route streams this long after they opened (plus up to 10% jitter),
+		 * overriding `pubsub.maxStreamAgeMs`. Pass `0`, `null`, or `Infinity` to
+		 * disable for this route.
+		 */
+		maxStreamAgeMs?: number | null
 		/**
 		 * @deprecated Ignored: after a queue overflow or a lost connection,
 		 * fnLive always reloads the snapshot and sends it, so no marker is needed.
@@ -466,7 +478,7 @@ type RuntimeLiveConfig = Omit<ChannelOptions, 'name'> & {
 	stateSchema?: AnySchema
 	emitSchema?: AnySchema
 	rerunGuards?: boolean
-	reauthorize?: AuthFn<Record<string, unknown>, unknown>
+	reauthorize?: AuthFn<Record<string, unknown>, unknown> | false
 	transformerFn?: (params: RuntimeParams & Record<string, unknown>) => unknown
 	shouldUpdate?: (params: RuntimeParams & Record<string, unknown>) => unknown
 	coalesceMs?: number
@@ -574,6 +586,26 @@ export function createFnLive(runtime: {
 		const rerunGuards = live.rerunGuards ?? true
 		if (typeof rerunGuards !== 'boolean')
 			throw new TypeError('orpc-fn: live.rerunGuards must be a boolean')
+		if (
+			live.reauthorize !== undefined &&
+			typeof live.reauthorize !== 'boolean' &&
+			typeof live.reauthorize !== 'function'
+		)
+			throw new TypeError(
+				'orpc-fn: live.reauthorize must be a function or boolean'
+			)
+		if (live.reauthorize === true && typeof live.authFn !== 'function')
+			throw new TypeError(
+				'orpc-fn: live.reauthorize: true requires a function live.authFn'
+			)
+		const reauthorizeFn =
+			typeof live.reauthorize === 'function'
+				? live.reauthorize
+				: live.reauthorize === false
+					? undefined
+					: typeof live.authFn === 'function'
+						? live.authFn
+						: undefined
 		// Assigned below; the handler only reads it once the stream is open.
 		let subscribeGuards: GuardRunner | undefined
 		const guardOptions = Object.fromEntries(
@@ -630,10 +662,9 @@ export function createFnLive(runtime: {
 						? { ...params, audit: auditHandle.detachedRecorder }
 						: params
 					const rerun = () => runSnapshot(rerunParams)
-					const hasReauthorize =
-						live.reauthorize !== undefined && live.reauthorize !== true
 					const needsAuthorize =
-						(rerunGuards && subscribeGuards !== undefined) || hasReauthorize
+						(rerunGuards && subscribeGuards !== undefined) ||
+						reauthorizeFn !== undefined
 					const authorize = async () => {
 						// A rerun calls the snapshot handler directly, past the
 						// procedure's middleware, so the guards run here.
@@ -643,13 +674,8 @@ export function createFnLive(runtime: {
 								context: params.context,
 								signal: params.signal
 							})
-						if (hasReauthorize) {
-							const raw = (
-								live.reauthorize as Exclude<
-									typeof live.reauthorize,
-									true | undefined
-								>
-							)({
+						if (reauthorizeFn) {
+							const raw = reauthorizeFn({
 								input: params.input,
 								context: params.context,
 								ctx: params.context

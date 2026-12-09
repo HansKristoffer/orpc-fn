@@ -30,7 +30,12 @@ import { createFnLive, fnLivePatch, type GuardRunner } from './live/fn-live.js'
 // `FnFactory` takes these from the `orpc-fn/live` entry, not their own files:
 // it puts that entry in every program that uses `createFn`, so declarations
 // an app emits for `fnLive` & co. can name them as `orpc-fn/live` types.
-import type { CreatePublisher, CreatePubSub, FnLive } from './live/index.js'
+import type {
+	CreatePublisher,
+	CreatePubSub,
+	FnLive,
+	PubSubSubscriberInfo
+} from './live/index.js'
 import { createLiveRuntime, type PubSubRuntimeOptions } from './live/pub-sub.js'
 import {
 	createDefaultLogger,
@@ -59,6 +64,7 @@ import {
 	REQUEST_TIMING
 } from './timing.js'
 import {
+	type AnyFnContext,
 	type AuditHandlerParamKey,
 	type BuilderLike,
 	type CompletedHookEvent,
@@ -368,6 +374,14 @@ export type FnFactory<TDef extends FnDefinition> = {
 	) => BoundCall<TContext>
 	/** Terminal, idempotent shutdown: close streams and await owned resources. */
 	shutdown: () => Promise<void>
+	/**
+	 * End every open route subscription matching `predicate` and return how
+	 * many were closed (e.g. on user lockout or token revocation). Server-side
+	 * `listen()` readers are skipped.
+	 */
+	disconnectPubSubSubscribers: (
+		predicate: (subscriber: PubSubSubscriberInfo<AnyFnContext<TDef>>) => boolean
+	) => number
 	/**
 	 * End every open subscription and return how many were closed. With
 	 * `overMs`, spread the closes evenly over that window so clients do not
@@ -1122,6 +1136,7 @@ export function createFn<
 		shutdown: auditRuntime
 			? () => auditRuntime.shutdown(() => live.shutdown())
 			: live.shutdown,
+		disconnectPubSubSubscribers: live.disconnectPubSubSubscribers,
 		drainPubSubSubscribers: live.drainPubSubSubscribers,
 		activePubSubSubscriberCount: live.activePubSubSubscriberCount
 	} as unknown as FnFactory<

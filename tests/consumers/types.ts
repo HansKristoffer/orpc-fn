@@ -36,8 +36,16 @@ import {
 } from 'orpc-fn/live'
 import { createMastraTool } from 'orpc-fn/mastra'
 import { allOf, anyOf, hasTag, hasTags, listTools, not } from 'orpc-fn/mcp'
-import { registerMcpTools } from 'orpc-fn/mcp/sdk'
-import { registerMcpTools as registerMcpToolsV2 } from 'orpc-fn/mcp/server'
+import {
+	prepareMcpTools,
+	registerMcpTools,
+	registerPreparedMcpTools
+} from 'orpc-fn/mcp/sdk'
+import {
+	prepareMcpTools as prepareMcpToolsV2,
+	registerMcpTools as registerMcpToolsV2,
+	registerPreparedMcpTools as registerPreparedMcpToolsV2
+} from 'orpc-fn/mcp/server'
 import { CLIENT_REQUEST_HEADERS, mountOrpc } from 'orpc-fn/hono'
 import { generateOpenApiDocument } from 'orpc-fn/openapi'
 import type { OpenAPIV3_1 } from '@orpc/openapi'
@@ -90,40 +98,41 @@ const authed = base.use(({ context, next }) => {
 	return next({ context: { user: context.user } })
 })
 
-const { fn, fnLive, createPubSub, readMeta } = createFn({
-	procedures: { public: base, protected: authed },
-	default: 'protected',
-	tags: ['internal', 'external'],
-	meta: defineMeta<{ readOnly?: boolean; risk?: 'low' | 'high' }>(),
-	otel,
-	logger: (_scope, span) => {
-		// The logger factory receives the real OpenTelemetry span type.
-		const typed: otel.Span | undefined = span
-		void typed
-		return appLogger
-	},
-	extras: ({ context }) => ({
-		db: { query: (sql: string) => [sql] },
-		t: context.user ? (((key) => key) as Translate) : undefined
-	}),
-	guards: {
-		neededFeatureFlags: (flags: string[], { context }) => {
-			// Guards see the union of every procedure's context.
-			const user: User | undefined = context.user
-			if (!flags.every((flag) => user?.flags.includes(flag))) {
-				throw new ORPCError('FORBIDDEN')
-			}
+const { fn, fnLive, createPubSub, readMeta, disconnectPubSubSubscribers } =
+	createFn({
+		procedures: { public: base, protected: authed },
+		default: 'protected',
+		tags: ['internal', 'external'],
+		meta: defineMeta<{ readOnly?: boolean; risk?: 'low' | 'high' }>(),
+		otel,
+		logger: (_scope, span) => {
+			// The logger factory receives the real OpenTelemetry span type.
+			const typed: otel.Span | undefined = span
+			void typed
+			return appLogger
 		},
-		permission: (_requirement: {
-			resource: string
-			action: 'read' | 'write'
-		}) => {}
-	},
-	spanAttributes: ({ context }) => ({ 'user.id': context.user?.id }),
-	onCompleted: ({ durationMs }) => ({ slow: durationMs > 1000 }),
-	isExpectedError: (error) => isExpectedClientError(error),
-	pubsub: { transport: memoryTransport() }
-})
+		extras: ({ context }) => ({
+			db: { query: (sql: string) => [sql] },
+			t: context.user ? (((key) => key) as Translate) : undefined
+		}),
+		guards: {
+			neededFeatureFlags: (flags: string[], { context }) => {
+				// Guards see the union of every procedure's context.
+				const user: User | undefined = context.user
+				if (!flags.every((flag) => user?.flags.includes(flag))) {
+					throw new ORPCError('FORBIDDEN')
+				}
+			},
+			permission: (_requirement: {
+				resource: string
+				action: 'read' | 'write'
+			}) => {}
+		},
+		spanAttributes: ({ context }) => ({ 'user.id': context.user?.id }),
+		onCompleted: ({ durationMs }) => ({ slow: durationMs > 1000 }),
+		isExpectedError: (error) => isExpectedClientError(error),
+		pubsub: { transport: memoryTransport() }
+	})
 
 // ── Context narrowing per procedure ─────────────────────────────────────────
 fn({
@@ -355,9 +364,35 @@ const changes = fn({
 			events: {
 				tenant: (event) =>
 					event.kind === 'a' ? { kind: event.kind } : undefined
-			}
+			},
+			skipForbidden: true
 		})
 })
+fn({
+	name: 'badChangesSkipForbidden',
+	stream: true,
+	input: z.object({}),
+	handler: ({ context, signal }) =>
+		invalidationStream({
+			context,
+			signal,
+			sources: { tenant: tenantChanges.subscribe },
+			// @ts-expect-error skipForbidden is a boolean
+			skipForbidden: 'yes'
+		})
+})
+
+const disconnectedCount: number = disconnectPubSubSubscribers(
+	({ context, channel, name }) => {
+		const id: string | undefined = context.user?.id
+		const ch: string = channel
+		const route: string = name
+		return id === 'u1' && ch.startsWith('tenant:') && route.length > 0
+	}
+)
+void disconnectedCount
+// @ts-expect-error predicate must return boolean
+disconnectPubSubSubscribers(({ context }) => context.user?.id)
 fn({
 	name: 'badChangesInput',
 	stream: true,
@@ -410,10 +445,61 @@ const list = fnLive({
 	live: {
 		eventSchema: z.object({ org: z.string() }),
 		channel: ({ org }) => `org:${org}`,
+		authFn: ({ input, context }) =>
+			input.org.length > 0 && context.user.id.length > 0,
+		reauthorize: true,
 		stateSchema: z.object({ org: z.string(), by: z.string() }),
 		emitSchema: z.object({ touched: z.string() }),
 		transformerFn: ({ previous, event }) =>
 			previous ? fnLivePatch(previous, { touched: event.org }) : undefined
+	}
+})
+fnLive({
+	name: 'listOptOutReauth',
+	input: z.object({ org: z.string() }),
+	handler: ({ input }) => ({ org: input.org }),
+	live: {
+		eventSchema: z.object({ org: z.string() }),
+		channel: ({ org }) => `org:${org}`,
+		authFn: ({ context }) => context.user.id.length > 0,
+		reauthorize: false,
+		maxStreamAgeMs: null
+	}
+})
+createPubSub({
+	name: 'busWithStreamAge',
+	channel: 'bus:age',
+	authFn: true,
+	inputSchema: z.object({}),
+	eventSchema: z.object({ id: z.string() }),
+	maxStreamAgeMs: 60_000
+})
+defineChangeBus({
+	name: 'scopedWithStreamAge',
+	prefix: 'scoped:age',
+	eventSchema: z.object({ tenantId: z.string() }),
+	maxStreamAgeMs: 0
+})
+fnLive({
+	name: 'listCustomReauth',
+	input: z.object({ org: z.string() }),
+	handler: ({ input }) => ({ org: input.org }),
+	live: {
+		eventSchema: z.object({ org: z.string() }),
+		channel: ({ org }) => `org:${org}`,
+		reauthorize: ({ input, context }) =>
+			input.org.length > 0 && context.user.id.length > 0
+	}
+})
+fnLive({
+	name: 'listBadReauth',
+	input: z.object({ org: z.string() }),
+	handler: ({ input }) => ({ org: input.org }),
+	live: {
+		eventSchema: z.object({ org: z.string() }),
+		channel: ({ org }) => `org:${org}`,
+		// @ts-expect-error reauthorize is a function or boolean
+		reauthorize: 'always'
 	}
 })
 type LiveOutputs = InferRouterOutputs<{ list: typeof list.procedure }>
@@ -999,6 +1085,20 @@ registerMcpTools(
 		context: () => ({})
 	}
 )
+const preparedV1 = prepareMcpTools({ tenantOnly }, { filter: () => true })
+registerPreparedMcpTools(mcpServer, preparedV1, {
+	context: () => ({ tenant: 't1' }),
+	include: (tool, context) => {
+		const tenant: string = context.tenant
+		const name: string = tool.name
+		return tenant.length > 0 && name.length > 0
+	}
+})
+registerPreparedMcpTools(mcpServer, preparedV1, {
+	context: () => ({ tenant: 't1' }),
+	// @ts-expect-error include must return boolean or Promise<boolean>
+	include: (_tool, context) => context.tenant
+})
 const mcpServerV2 = new McpServerV2(
 	{ name: 'consumer', version: '1' },
 	{ capabilities: { tools: {} } }
@@ -1017,6 +1117,12 @@ registerMcpToolsV2(
 		context: () => ({})
 	}
 )
+const preparedV2 = prepareMcpToolsV2({ tenantOnly }, { filter: () => true })
+registerPreparedMcpToolsV2(mcpServerV2.server, preparedV2, {
+	context: () => ({ tenant: 't1' }),
+	include: async (tool, context) =>
+		context.tenant.length > 0 && tool.name.length > 0
+})
 const unknownError: unknown = new Error()
 if (hasOrpcErrorCode(unknownError, 'NOT_FOUND')) {
 	const code: 'NOT_FOUND' = unknownError.code
