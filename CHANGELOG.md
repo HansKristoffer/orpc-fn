@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.18.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.17.0...v0.18.0) (2026-12-10)
+
+
+### Features
+
+* **mcp:** add progressHeartbeatMs and progress reporter in MCP context ([04c6cb7](https://github.com/HansKristoffer/orpc-fn/commit/04c6cb788843799410c748a320360889730843d0))
+* **mcp:** add progressHeartbeatMs and progress reporter in MCP context ([6a311d2](https://github.com/HansKristoffer/orpc-fn/commit/6a311d208a4ae669c9781f07a051657013e580f3))
+
 ## [0.17.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.16.0...v0.17.0) (2026-12-10)
 
 
