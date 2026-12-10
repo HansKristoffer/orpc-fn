@@ -281,6 +281,35 @@ describe('meta', () => {
 		expect(readFnMeta(plain).name).toBeUndefined()
 		expect(readFnMeta(plain).description).toBe('')
 	})
+
+	test('factory readMeta preserves factory meta and procedure keys for erased procedures', () => {
+		const route = fn({
+			name: 'test.erased',
+			procedure: 'public',
+			meta: { readOnly: true },
+			handler: () => 1
+		})
+		// Concrete route keeps exact procedure key ('public' | undefined).
+		const concrete = readMeta(route)
+		const exactKey: 'public' | undefined = concrete.procedure
+		const exactMeta: boolean | undefined = concrete.meta.readOnly
+		expect(exactKey).toBe('public')
+		expect(exactMeta).toBe(true)
+
+		// Erased AnyProcedure falls back to factory's meta & procedure key union.
+		const erased = route as import('@orpc/server').AnyProcedure
+		const fromErased = readMeta(erased)
+		const keyUnion: 'public' | 'protected' | 'support' | undefined =
+			fromErased.procedure
+		const flag: boolean | undefined = fromErased.meta.readOnly
+		// @ts-expect-error erased procedure key is narrowed to the factory's procedure keys
+		const wrongKey: 'admin' | undefined = fromErased.procedure
+		// @ts-expect-error erased meta follows the factory's meta contract
+		const wrongMeta: string | undefined = fromErased.meta.readOnly
+		void [wrongKey, wrongMeta]
+		expect(keyUnion).toBe('public')
+		expect(flag).toBe(true)
+	})
 })
 
 describe('fn.completed', () => {

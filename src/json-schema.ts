@@ -154,13 +154,19 @@ export function rawInputSchema<TIn>(
 	}
 }
 
+const outputConversions = new WeakMap<
+	ToolSchema,
+	() => [schema: JsonSchema, optional: boolean]
+>()
+
 /** Tool output the procedure already validated: described, passed through. */
 export function passThroughOutputSchema<TOut>(
 	schema: AnySchema,
 	options: ToolSchemaOptions = {}
 ): ToolSchema<TOut> {
-	const jsonSchema = toolJsonSchema(lazyConversion(schema, 'output'), options)
-	return {
+	const conversion = lazyConversion(schema, 'output')
+	const jsonSchema = toolJsonSchema(conversion, options)
+	const toolSchema: ToolSchema<TOut> = {
 		'~standard': {
 			version: 1,
 			vendor: 'orpc-fn',
@@ -168,6 +174,8 @@ export function passThroughOutputSchema<TOut>(
 			jsonSchema: { input: jsonSchema, output: jsonSchema }
 		}
 	}
+	outputConversions.set(toolSchema, conversion)
+	return toolSchema
 }
 
 /** The tool input of `procedure`'s sole input schema, or undefined without one. */
@@ -178,6 +186,19 @@ export function procedureInputSchema(
 ): ToolSchema | undefined {
 	const schema = soleSchema(procedureDefinition(procedure).inputSchemas, what)
 	return schema && rawInputSchema(schema, options)
+}
+
+/**
+ * The tool output of `procedure`'s single output schema, or undefined when
+ * absent or when multiple output schemas are stacked.
+ */
+export function procedureOutputSchema(
+	procedure: object,
+	options: ToolSchemaOptions
+): ToolSchema | undefined {
+	const schemas = procedureDefinition(procedure).outputSchemas
+	if (schemas.length !== 1) return undefined
+	return passThroughOutputSchema(schemas[0]!, options)
 }
 
 const emptyObject = (): JsonSchema => ({ type: 'object', properties: {} })
@@ -201,5 +222,18 @@ export function objectInputJsonSchema(
 	schema: ToolSchema
 ): JsonSchema | undefined {
 	const json = schema['~standard'].jsonSchema.input()
+	return extractJsonObjectSchemaEntries(json) === undefined ? undefined : json
+}
+
+/**
+ * The JSON Schema a tool returns when it is a non-optional top-level object
+ * (including object unions/intersections), or undefined otherwise.
+ */
+export function objectOutputJsonSchema(
+	schema: ToolSchema
+): JsonSchema | undefined {
+	const conversion = outputConversions.get(schema)
+	if (conversion?.()[1]) return undefined
+	const json = schema['~standard'].jsonSchema.output()
 	return extractJsonObjectSchemaEntries(json) === undefined ? undefined : json
 }

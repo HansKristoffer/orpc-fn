@@ -80,6 +80,7 @@ import {
 	type HandlerParamKey,
 	type MaybePromise,
 	type ProcedureHookParams,
+	type ProcedureKey,
 	type ProcedureSpecOf,
 	type RejectKeys,
 	RESERVED_OPTION_KEYS,
@@ -348,10 +349,16 @@ export type FnFactory<TDef extends FnDefinition> = {
 	createPubSub: CreatePubSub<TDef>
 	createPublisher: CreatePublisher
 	createRouter: typeof createRouter
-	/** `readFnMeta`, with guard values typed by this factory's guards. */
+	/**
+	 * `readFnMeta`, with guard values typed by this factory's guards and erased
+	 * procedures falling back to this factory's `meta` and `procedure` keys.
+	 */
 	readMeta: <T extends AnyProcedure | AnyProcedureContract>(
 		procedure: T
-	) => Omit<FnMetaOf<T>, 'guards' | 'dynamicGuards'> & {
+	) => Omit<
+		FnMetaOf<T, TDef['meta'], ProcedureKey<TDef>>,
+		'guards' | 'dynamicGuards'
+	> & {
 		guards: GuardOptions<TDef['guards']>
 		dynamicGuards: readonly (keyof TDef['guards'] & string)[]
 	}
