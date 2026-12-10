@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.16.0...v0.17.0) (2026-12-10)
+
+
+### Features
+
+* **mcp,meta:** add MCP v2 authInfo, annotations, structured output, McpServer target, and typed erased readMeta ([#57](https://github.com/HansKristoffer/orpc-fn/issues/57)) ([d82c364](https://github.com/HansKristoffer/orpc-fn/commit/d82c36411359675b9868fa7e46c6ff3019755fc9))
+
 ## [0.16.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.15.1...v0.16.0) (2026-12-09)
 
 
