@@ -352,3 +352,47 @@ test('MCP SDK v1 accepts McpServer directly, forwards authInfo, and emits struct
 		await mcp.close()
 	}
 })
+
+test('MCP SDK v1 emits progress heartbeats when client sends progressToken', async () => {
+	const { fn } = createFn({
+		procedures: { public: os },
+		default: 'public',
+		logger: () => quiet
+	})
+	const slow = fn({
+		name: 'slow.v1',
+		handler: async () => {
+			await new Promise((resolve) => setTimeout(resolve, 80))
+			return 'ok'
+		}
+	})
+	const mcp = new McpServer(
+		{ name: 'v1-progress', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const client = new Client({ name: 'v1-client', version: '1' })
+	registerMcpTools(
+		mcp,
+		{ slow },
+		{ filter: () => true, context: () => ({}), progressHeartbeatMs: 25 }
+	)
+	const [clientTransport, serverTransport] =
+		InMemoryTransport.createLinkedPair()
+	await mcp.connect(serverTransport)
+	await client.connect(clientTransport)
+	try {
+		const events: number[] = []
+		const res = await client.callTool({ name: 'slow-v1' }, undefined, {
+			timeout: 55,
+			resetTimeoutOnProgress: true,
+			onprogress: (p) => {
+				events.push(p.progress)
+			}
+		})
+		expect(res.content).toEqual([{ type: 'text', text: 'ok' }])
+		expect(events.length).toBeGreaterThanOrEqual(2)
+	} finally {
+		await client.close()
+		await mcp.close()
+	}
+})
