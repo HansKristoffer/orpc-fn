@@ -111,23 +111,34 @@ export type FnBrand<TMeta extends object, TKey extends string> = {
 	readonly '~orpc-fn'?: { meta: TMeta; procedure: TKey }
 }
 
-type UnwrapBrand<TStored> = [TStored] extends [never]
-	? FnMeta<Record<string, unknown>, string>
+type UnwrapBrand<
+	TStored,
+	TFallbackMeta extends object = Record<string, unknown>,
+	TFallbackKey extends string = string
+> = [TStored] extends [never]
+	? FnMeta<TFallbackMeta, TFallbackKey>
 	: TStored extends {
 				meta: infer M extends object
 				procedure: infer K extends string
 			}
 		? FnMeta<M, K>
-		: FnMeta<Record<string, unknown>, string>
+		: FnMeta<TFallbackMeta, TFallbackKey>
 
 /**
  * What `readFnMeta` returns for `T`: the app's meta type and the procedure
- * key of a `fn()` route, `Record<string, unknown>` and `string` for any other
- * procedure.
+ * key of a `fn()` route, falling back to `TFallbackMeta` and `TFallbackKey`
+ * (by default `Record<string, unknown>` and `string`) for unbranded or erased
+ * procedures.
  */
-export type FnMetaOf<T> = T extends { readonly '~orpc-fn'?: infer TStored }
-	? UnwrapBrand<Exclude<TStored, undefined>>
-	: FnMeta<Record<string, unknown>, string>
+export type FnMetaOf<
+	T,
+	TFallbackMeta extends object = Record<string, unknown>,
+	TFallbackKey extends string = string
+> = 0 extends 1 & T
+	? FnMeta<TFallbackMeta, TFallbackKey>
+	: T extends { readonly '~orpc-fn'?: infer TStored }
+		? UnwrapBrand<Exclude<TStored, undefined>, TFallbackMeta, TFallbackKey>
+		: FnMeta<TFallbackMeta, TFallbackKey>
 
 /** Declares the route metadata contract; it does not provide defaults. */
 export function defineMeta<T extends object>(): T {

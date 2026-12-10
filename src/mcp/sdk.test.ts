@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { os, ORPCError } from '@orpc/server'
 import { z } from 'zod'
 import { createFn, readFnMeta } from '../index.js'
@@ -285,4 +287,68 @@ test('MCP SDK v1 include filters tools/list per caller and hides excluded tools 
 			include: true
 		})
 	).toThrow('orpc-fn: MCP include must be a function')
+})
+
+test('MCP SDK v1 accepts McpServer directly, forwards authInfo, and emits structuredContent', async () => {
+	const { fn } = createFn({
+		procedures: { public: os.$context<{ clientId: string | undefined }>() },
+		default: 'public',
+		logger: () => quiet
+	})
+	const routes = {
+		info: fn({
+			name: 'app.info',
+			method: 'GET',
+			summary: 'App info',
+			description: 'Returns caller client id.',
+			output: z.object({ clientId: z.string(), count: z.bigint() }),
+			handler: ({ context }) => ({
+				clientId: context.clientId ?? 'none',
+				count: 7n
+			})
+		})
+	}
+	const mcp = new McpServer(
+		{ name: 'v1-direct', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const client = new Client({ name: 'v1-client', version: '1' })
+	registerMcpTools(mcp, routes, {
+		filter: () => true,
+		annotations: () => ({ openWorldHint: false }),
+		context: ({ authInfo }) => ({ clientId: authInfo?.clientId })
+	})
+	const [clientTransport, serverTransport] =
+		InMemoryTransport.createLinkedPair()
+	const authInfo: AuthInfo = {
+		token: 't1',
+		clientId: 'v1-client-id',
+		scopes: []
+	}
+	const origSend = clientTransport.send.bind(clientTransport)
+	clientTransport.send = (message, options) =>
+		origSend(message, { ...options, authInfo })
+	await mcp.connect(serverTransport)
+	await client.connect(clientTransport)
+	try {
+		const listed = await client.listTools()
+		expect(listed.tools[0]).toMatchObject({
+			name: 'app-info',
+			title: 'App info',
+			description: 'Returns caller client id.',
+			annotations: { readOnlyHint: true, openWorldHint: false },
+			outputSchema: { type: 'object', required: ['clientId', 'count'] }
+		})
+		const called = await client.callTool({ name: 'app-info' })
+		expect(called.content).toEqual([
+			{ type: 'text', text: '{"clientId":"v1-client-id","count":"7"}' }
+		])
+		expect(called.structuredContent).toEqual({
+			clientId: 'v1-client-id',
+			count: '7'
+		})
+	} finally {
+		await client.close()
+		await mcp.close()
+	}
 })

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/client'
 import {
+	type AuthInfo,
 	InMemoryTransport,
 	McpServer,
 	Server
@@ -15,10 +16,18 @@ import {
 } from './server.js'
 import { quiet } from '../../tests/fixture.js'
 
-async function connect(server: Pick<Server, 'connect' | 'close'>) {
+async function connect(
+	server: Pick<Server, 'connect' | 'close'>,
+	authInfo?: AuthInfo
+) {
 	const client = new Client({ name: 'test-client', version: '1' })
 	const [clientTransport, serverTransport] =
 		InMemoryTransport.createLinkedPair()
+	if (authInfo) {
+		const originalSend = clientTransport.send.bind(clientTransport)
+		clientTransport.send = (message, options) =>
+			originalSend(message, { ...options, authInfo })
+	}
 	await server.connect(serverTransport)
 	await client.connect(clientTransport)
 	return client
@@ -200,5 +209,299 @@ test('MCP SDK v2 include filters tools/list and tools/call per caller', async ()
 	} finally {
 		await client.close()
 		await server.close()
+	}
+})
+
+test('MCP SDK v2 accepts McpServer directly and forwards authInfo to context on list and call', async () => {
+	const { fn } = createFn({
+		procedures: {
+			public: os.$context<{ scopes: string[]; clientId?: string | undefined }>()
+		},
+		default: 'public',
+		tags: ['public', 'admin'],
+		logger: () => quiet
+	})
+	const routes = {
+		whoami: fn({
+			name: 'auth.whoami',
+			tags: ['public'],
+			handler: ({ context }) => ({
+				clientId: context.clientId ?? 'anon',
+				scopes: context.scopes
+			})
+		}),
+		secret: fn({
+			name: 'auth.secret',
+			tags: ['admin'],
+			handler: () => 'top-secret'
+		})
+	}
+	const seenRequests: Array<{
+		name: string
+		hasAuthKey: boolean
+		token: string | undefined
+	}> = []
+	const mcp = new McpServer(
+		{ name: 'direct-mcp', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const prepared = prepareMcpTools(routes, { filter: () => true })
+	expect(prepared.toolsByName).toBeInstanceOf(Map)
+	expect(prepared.toolsByName.get('auth-whoami')?.name).toBe('auth-whoami')
+
+	// Pass McpServer directly (not mcp.server).
+	registerPreparedMcpTools(mcp, prepared, {
+		context: (req) => {
+			seenRequests.push({
+				name: req.name,
+				hasAuthKey: 'authInfo' in req,
+				token: req.authInfo?.token
+			})
+			return {
+				scopes: req.authInfo?.scopes ?? [],
+				clientId: req.authInfo?.clientId
+			}
+		},
+		include: (tool, context) =>
+			context.scopes.includes('admin') ||
+			!readFnMeta(tool.procedure).tags.includes('admin')
+	})
+
+	const authInfo: AuthInfo = {
+		token: 'tok-123',
+		clientId: 'client-a',
+		scopes: ['read']
+	}
+	const client = await connect(mcp, authInfo)
+	try {
+		const listed = await client.listTools()
+		expect(listed.tools.map((t) => t.name)).toEqual(['auth-whoami'])
+		const called = await client.callTool({ name: 'auth-whoami' })
+		expect(called.content).toEqual([
+			{ type: 'text', text: '{"clientId":"client-a","scopes":["read"]}' }
+		])
+		expect(seenRequests).toEqual([
+			{ name: 'tools/list', hasAuthKey: true, token: 'tok-123' },
+			{ name: 'auth-whoami', hasAuthKey: true, token: 'tok-123' }
+		])
+	} finally {
+		await client.close()
+		await mcp.close()
+	}
+
+	// Without authInfo on the transport, authInfo is omitted from the context request.
+	seenRequests.length = 0
+	const unauthMcp = new McpServer(
+		{ name: 'unauth-mcp', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	registerMcpTools(unauthMcp, routes, {
+		filter: () => true,
+		context: (req) => {
+			seenRequests.push({
+				name: req.name,
+				hasAuthKey: 'authInfo' in req,
+				token: req.authInfo?.token
+			})
+			return { scopes: [] }
+		}
+	})
+	const unauthClient = await connect(unauthMcp)
+	try {
+		await unauthClient.callTool({ name: 'auth-whoami' })
+		expect(seenRequests).toEqual([
+			{ name: 'auth-whoami', hasAuthKey: false, token: undefined }
+		])
+	} finally {
+		await unauthClient.close()
+		await unauthMcp.close()
+	}
+
+	// Rejects non-server targets at runtime.
+	expect(() =>
+		registerPreparedMcpTools(
+			// @ts-expect-error invalid server target
+			{},
+			prepared,
+			{ context: () => ({ scopes: [] }) }
+		)
+	).toThrow('orpc-fn: registerMcpTools expects an MCP Server or McpServer')
+})
+
+test('MCP SDK v2 emits outputSchema, structuredContent, title and full annotations', async () => {
+	const { fn } = createFn({
+		procedures: { public: os },
+		default: 'public',
+		logger: () => quiet
+	})
+	const routes = {
+		getItem: fn({
+			name: 'item.get',
+			method: 'GET',
+			summary: 'Get item',
+			description: 'Retrieve an item with its timestamp and counter.',
+			output: z.object({
+				id: z.string(),
+				count: z.bigint(),
+				createdAt: z.date(),
+				note: z.string().optional()
+			}),
+			handler: () => ({
+				id: 'it-1',
+				count: 9007199254740993n,
+				createdAt: new Date('2026-01-02T03:04:05.000Z')
+			})
+		}),
+		unionObj: fn({
+			name: 'item.lookup',
+			method: 'GET',
+			output: z.union([
+				z.object({ found: z.literal(true), id: z.string() }),
+				z.object({ found: z.literal(false) })
+			]),
+			handler: () => ({ found: true as const, id: 'it-2' })
+		}),
+		listItems: fn({
+			name: 'item.list',
+			method: 'GET',
+			output: z.array(z.string()),
+			handler: () => ['a', 'b']
+		}),
+		countItems: fn({
+			name: 'item.count',
+			method: 'GET',
+			output: z.number(),
+			handler: () => 5
+		}),
+		maybeItem: fn({
+			name: 'item.maybe',
+			method: 'GET',
+			output: z.object({ id: z.string() }).nullable(),
+			handler: () => ({ id: 'x' })
+		}),
+		optionalItem: fn({
+			name: 'item.optional',
+			method: 'GET',
+			output: z.object({ id: z.string() }).optional(),
+			handler: () => ({ id: 'x' })
+		}),
+		deleteItem: fn({
+			name: 'item.delete',
+			method: 'DELETE',
+			summary: 'Delete item',
+			handler: () => ({ deleted: true })
+		})
+	}
+
+	const mcp = new McpServer(
+		{ name: 'structured', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	registerMcpTools(mcp, routes, {
+		filter: () => true,
+		context: () => ({}),
+		annotations: (proc) =>
+			readFnMeta(proc).method === 'DELETE'
+				? { destructiveHint: true, idempotentHint: true, openWorldHint: false }
+				: undefined
+	})
+
+	const client = await connect(mcp)
+	try {
+		const { tools } = await client.listTools()
+		const byName = new Map(tools.map((t) => [t.name, t]))
+
+		// Object output schema + distinct title + default readOnlyHint.
+		const getTool = byName.get('item-get')
+		expect(getTool?.title).toBe('Get item')
+		expect(getTool?.description).toBe(
+			'Retrieve an item with its timestamp and counter.'
+		)
+		expect(getTool?.outputSchema).toMatchObject({
+			type: 'object',
+			required: ['id', 'count', 'createdAt']
+		})
+		expect(getTool?.annotations).toEqual({ readOnlyHint: true })
+
+		// Object union output schema is included with type: 'object'.
+		expect(byName.get('item-lookup')?.outputSchema).toMatchObject({
+			type: 'object',
+			anyOf: expect.any(Array)
+		})
+
+		// Non-object, nullable, optional, and absent output schemas omit outputSchema.
+		expect(byName.get('item-list')?.outputSchema).toBeUndefined()
+		expect(byName.get('item-count')?.outputSchema).toBeUndefined()
+		expect(byName.get('item-maybe')?.outputSchema).toBeUndefined()
+		expect(byName.get('item-optional')?.outputSchema).toBeUndefined()
+		expect(byName.get('item-delete')?.outputSchema).toBeUndefined()
+
+		// Full annotations forwarded through tools/list.
+		expect(byName.get('item-delete')?.annotations).toEqual({
+			readOnlyHint: false,
+			destructiveHint: true,
+			idempotentHint: true,
+			openWorldHint: false
+		})
+
+		// Object output returns both text content and BigInt/Date-normalized structuredContent.
+		const getResult = await client.callTool({ name: 'item-get' })
+		const expectedJson = {
+			id: 'it-1',
+			count: '9007199254740993',
+			createdAt: '2026-01-02T03:04:05.000Z'
+		}
+		expect(getResult.content).toEqual([
+			{ type: 'text', text: JSON.stringify(expectedJson) }
+		])
+		expect(getResult.structuredContent).toEqual(expectedJson)
+
+		// Object union also populates structuredContent.
+		const lookupResult = await client.callTool({ name: 'item-lookup' })
+		expect(lookupResult.structuredContent).toEqual({ found: true, id: 'it-2' })
+
+		// Non-object and schemaless tools omit structuredContent.
+		expect(
+			(await client.callTool({ name: 'item-list' })).structuredContent
+		).toBeUndefined()
+		expect(
+			(await client.callTool({ name: 'item-count' })).structuredContent
+		).toBeUndefined()
+		expect(
+			(await client.callTool({ name: 'item-maybe' })).structuredContent
+		).toBeUndefined()
+		expect(
+			(await client.callTool({ name: 'item-optional' })).structuredContent
+		).toBeUndefined()
+		expect(
+			(await client.callTool({ name: 'item-delete' })).structuredContent
+		).toBeUndefined()
+	} finally {
+		await client.close()
+		await mcp.close()
+	}
+
+	// Custom formatResult takes precedence and does not inject structuredContent.
+	const customMcp = new McpServer(
+		{ name: 'custom-fmt', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	registerMcpTools(
+		customMcp,
+		{ getItem: routes.getItem },
+		{
+			filter: () => true,
+			context: () => ({}),
+			formatResult: () => ({ content: [{ type: 'text', text: 'custom' }] })
+		}
+	)
+	const customClient = await connect(customMcp)
+	try {
+		const res = await customClient.callTool({ name: 'item-get' })
+		expect(res.content).toEqual([{ type: 'text', text: 'custom' }])
+		expect(res.structuredContent).toBeUndefined()
+	} finally {
+		await customClient.close()
+		await customMcp.close()
 	}
 })

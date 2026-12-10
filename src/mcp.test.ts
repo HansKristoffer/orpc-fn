@@ -317,3 +317,138 @@ describe('tool JSON Schema size', () => {
 		expect(json.properties.id?.pattern).toBeString()
 	})
 })
+
+describe('titles, full annotations, and outputSchema', () => {
+	const getThing = fn({
+		name: 'thing.get',
+		method: 'GET',
+		procedure: 'public',
+		summary: 'Get thing',
+		description: 'Fetch a thing by its identifier.',
+		output: z.object({ id: z.uuid(), count: z.number() }),
+		handler: () => ({ id: '00000000-0000-4000-8000-000000000000', count: 1 })
+	})
+	const deleteThing = fn({
+		name: 'thing.delete',
+		method: 'DELETE',
+		procedure: 'public',
+		summary: 'Delete thing',
+		output: z.boolean(),
+		handler: () => true
+	})
+	const updateThing = fn({
+		name: 'thing.update',
+		method: 'PUT',
+		procedure: 'public',
+		description: 'Replace a thing completely.',
+		handler: () => 'ok'
+	})
+	const catalog = createRouter({ getThing, deleteThing, updateThing })
+
+	test('title defaults to summary only when description is distinct, and title callback overrides it', () => {
+		const tools = listTools(catalog)
+		expect(tools.find((t) => t.name === 'thing-get')?.config).toMatchObject({
+			title: 'Get thing',
+			description: 'Fetch a thing by its identifier.'
+		})
+		// Only summary set: used as description, not duplicated into title.
+		const del = tools.find((t) => t.name === 'thing-delete')?.config
+		expect(del?.description).toBe('Delete thing')
+		expect(del?.title).toBeUndefined()
+		expect('title' in (del ?? {})).toBe(false)
+		// Only description set: no title.
+		const upd = tools.find((t) => t.name === 'thing-update')?.config
+		expect(upd?.description).toBe('Replace a thing completely.')
+		expect(upd?.title).toBeUndefined()
+
+		// Explicit title callback overrides (and returning undefined/'' omits title).
+		const custom = listTools(catalog, {
+			title: (proc, path) =>
+				readFnMeta(proc).method === 'DELETE'
+					? `Danger: ${path.join('.')}`
+					: undefined
+		})
+		expect(custom.find((t) => t.name === 'thing-get')?.config.title).toBe(
+			undefined
+		)
+		expect(custom.find((t) => t.name === 'thing-delete')?.config.title).toBe(
+			'Danger: deleteThing'
+		)
+	})
+
+	test('annotations merges full MCP hints on top of readOnlyHint', () => {
+		const tools = listTools(catalog, {
+			readOnly: (proc) => readFnMeta(proc).method === 'GET',
+			annotations: (proc) => {
+				const method = readFnMeta(proc).method
+				if (method === 'DELETE') {
+					return {
+						destructiveHint: true,
+						idempotentHint: true,
+						openWorldHint: false,
+						title: 'Delete record'
+					}
+				}
+				if (method === 'PUT') {
+					return {
+						readOnlyHint: true,
+						destructiveHint: undefined
+					}
+				}
+				return undefined
+			}
+		})
+		expect(
+			tools.find((t) => t.name === 'thing-get')?.config.annotations
+		).toEqual({ readOnlyHint: true })
+		expect(
+			tools.find((t) => t.name === 'thing-delete')?.config.annotations
+		).toEqual({
+			readOnlyHint: false,
+			destructiveHint: true,
+			idempotentHint: true,
+			openWorldHint: false,
+			title: 'Delete record'
+		})
+		const putAnnotations = tools.find((t) => t.name === 'thing-update')?.config
+			.annotations
+		expect(putAnnotations).toEqual({ readOnlyHint: true })
+		expect('destructiveHint' in (putAnnotations ?? {})).toBe(false)
+	})
+
+	test('outputSchema is attached for single output schemas and respects keepFormatPatterns', () => {
+		const compact = listTools(catalog)
+		const getOut = compact
+			.find((t) => t.name === 'thing-get')
+			?.config.outputSchema?.['~standard'].jsonSchema.output() as {
+			properties: Record<string, Record<string, unknown>>
+		}
+		expect(getOut.properties.id).toEqual({ type: 'string', format: 'uuid' })
+		expect(
+			compact.find((t) => t.name === 'thing-update')?.config.outputSchema
+		).toBeUndefined()
+
+		const verbose = listTools(catalog, { keepFormatPatterns: true })
+		const verboseOut = verbose
+			.find((t) => t.name === 'thing-get')
+			?.config.outputSchema?.['~standard'].jsonSchema.output() as {
+			properties: Record<string, Record<string, unknown>>
+		}
+		expect(verboseOut.properties.id?.pattern).toBeString()
+	})
+
+	test('non-function annotations and title throw TypeError', () => {
+		expect(() =>
+			listTools(catalog, {
+				// @ts-expect-error annotations must be a function
+				annotations: { destructiveHint: true }
+			})
+		).toThrow('orpc-fn: MCP annotations must be a function')
+		expect(() =>
+			listTools(catalog, {
+				// @ts-expect-error title must be a function
+				title: 'static'
+			})
+		).toThrow('orpc-fn: MCP title must be a function')
+	})
+})

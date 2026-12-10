@@ -1,33 +1,45 @@
-import type { CallToolResult, Server } from '@modelcontextprotocol/server'
+import type {
+	AuthInfo,
+	CallToolResult,
+	Server
+} from '@modelcontextprotocol/server'
 import type { AnyRouter } from '@orpc/server'
 import {
 	createToolHandlers,
 	type McpCallOptions,
 	type PreparedMcpTools,
 	type PrepareMcpToolsOptions,
-	prepareMcpTools
+	prepareMcpTools,
+	unwrapMcpServer
 } from './core.js'
 
 export {
 	formatMcpResult,
 	type McpTool,
+	type McpToolAnnotations,
 	prepareMcpTools,
 	type PreparedMcpTools
 } from './core.js'
+
+/** Either a low-level MCP v2 `Server` or an `McpServer` wrapping `.server`. */
+export type McpServerLike =
+	| Pick<Server, 'setRequestHandler'>
+	| { readonly server: Pick<Server, 'setRequestHandler'> }
 
 export type RegisterMcpToolsOptions<R extends AnyRouter> =
 	PrepareMcpToolsOptions & RegisterPreparedMcpToolsOptions<R>
 
 /** Options for registering tools from {@link prepareMcpTools}. */
 export type RegisterPreparedMcpToolsOptions<R extends AnyRouter> =
-	McpCallOptions<R, CallToolResult>
+	McpCallOptions<R, CallToolResult, AuthInfo>
 
 /**
- * Register on the SDK v2 (`@modelcontextprotocol/server`) low-level Server, or
- * on McpServer.server. Declare `capabilities: { tools: {} }` on the Server.
+ * Register on an SDK v2 (`@modelcontextprotocol/server`) `McpServer` or
+ * low-level `Server` (including `McpServer.server`). Declare
+ * `capabilities: { tools: {} }` on the server.
  */
 export function registerMcpTools<R extends AnyRouter>(
-	server: Pick<Server, 'setRequestHandler'>,
+	server: McpServerLike,
 	router: R,
 	options: RegisterMcpToolsOptions<R>
 ): readonly string[] {
@@ -40,19 +52,21 @@ export function registerMcpTools<R extends AnyRouter>(
 
 /** Register tools listed once with {@link prepareMcpTools}, e.g. on a server built per request. */
 export function registerPreparedMcpTools<R extends AnyRouter>(
-	server: Pick<Server, 'setRequestHandler'>,
+	server: McpServerLike,
 	tools: PreparedMcpTools<R>,
 	options: RegisterPreparedMcpToolsOptions<R>
 ): readonly string[] {
+	const target = unwrapMcpServer(server)
 	const handlers = createToolHandlers(tools, options)
-	server.setRequestHandler('tools/list', (_request, ctx) =>
-		handlers.list(ctx.mcpReq.signal)
+	target.setRequestHandler('tools/list', (_request, ctx) =>
+		handlers.list(ctx.mcpReq.signal, ctx.http?.authInfo)
 	)
-	server.setRequestHandler('tools/call', (request, ctx) =>
+	target.setRequestHandler('tools/call', (request, ctx) =>
 		handlers.call(
 			request.params.name,
 			request.params.arguments,
-			ctx.mcpReq.signal
+			ctx.mcpReq.signal,
+			ctx.http?.authInfo
 		)
 	)
 	return tools.names

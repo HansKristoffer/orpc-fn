@@ -1,9 +1,16 @@
 // Type tests run against the packed package (NodeNext and Bundler resolution).
 import type { InferToolInput, InferToolOutput } from '@mastra/core/tools'
 import * as otel from '@opentelemetry/api'
+import type { AuthInfo as AuthInfoV1 } from '@modelcontextprotocol/sdk/server/auth/types.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { McpServer as McpServerV2 } from '@modelcontextprotocol/server'
+import { McpServer as McpServerV1 } from '@modelcontextprotocol/sdk/server/mcp.js'
 import {
+	type AuthInfo as AuthInfoV2,
+	McpServer as McpServerV2
+} from '@modelcontextprotocol/server'
+import type { AnyProcedureContract } from '@orpc/contract'
+import {
+	type AnyProcedure,
 	eventIterator,
 	type InferRouterInputs,
 	type InferRouterOutputs,
@@ -271,6 +278,50 @@ export type MetaNames = [
 		Equal<
 			FnMetaOf<ReturnType<typeof os.handler>>['meta'],
 			Partial<Record<string, unknown>>
+		>
+	>,
+	// Factory readMeta keeps exact procedure key for concrete routes and falls
+	// back to factory meta & procedure keys for erased procedures/contracts.
+	Assert<
+		Equal<
+			ReturnType<typeof readMeta<typeof inOut>>['procedure'],
+			'protected' | undefined
+		>
+	>,
+	Assert<
+		Equal<ReturnType<typeof readMeta<AnyProcedure>>['meta'], Partial<RouteMeta>>
+	>,
+	Assert<
+		Equal<
+			ReturnType<typeof readMeta<AnyProcedure>>['procedure'],
+			'public' | 'protected' | undefined
+		>
+	>,
+	Assert<
+		Equal<
+			ReturnType<typeof readMeta<AnyProcedure | AnyProcedureContract>>['meta'],
+			Partial<RouteMeta>
+		>
+	>,
+	Assert<
+		Equal<
+			ReturnType<
+				typeof readMeta<AnyProcedure | AnyProcedureContract>
+			>['procedure'],
+			'public' | 'protected' | undefined
+		>
+	>,
+	// Standalone readFnMeta on erased AnyProcedure stays untyped.
+	Assert<
+		Equal<
+			ReturnType<typeof readFnMeta<AnyProcedure>>['meta'],
+			Partial<Record<string, unknown>>
+		>
+	>,
+	Assert<
+		Equal<
+			ReturnType<typeof readFnMeta<AnyProcedure>>['procedure'],
+			string | undefined
 		>
 	>
 ]
@@ -1119,10 +1170,75 @@ registerMcpToolsV2(
 )
 const preparedV2 = prepareMcpToolsV2({ tenantOnly }, { filter: () => true })
 registerPreparedMcpToolsV2(mcpServerV2.server, preparedV2, {
-	context: () => ({ tenant: 't1' }),
-	include: async (tool, context) =>
-		context.tenant.length > 0 && tool.name.length > 0
+	context: ({ authInfo }) => {
+		const typed: AuthInfoV2 | undefined = authInfo
+		void typed
+		return { tenant: authInfo?.clientId ?? 't1' }
+	},
+	include: async (tool, context) => {
+		const meta = readMeta(tool.procedure)
+		const risk: 'low' | 'high' | undefined = meta.meta.risk
+		const proc: 'public' | 'protected' | undefined = meta.procedure
+		void [risk, proc]
+		return context.tenant.length > 0 && tool.name.length > 0
+	}
 })
+// Passing McpServer directly works for both SDK v1 and SDK v2, alongside full annotations and title.
+const mcpWrapperV1 = new McpServerV1(
+	{ name: 'consumer-v1', version: '1' },
+	{ capabilities: { tools: {} } }
+)
+registerMcpTools(
+	mcpWrapperV1,
+	{ foreign },
+	{
+		filter: (proc) => readMeta(proc).procedure !== 'public',
+		annotations: (proc) => ({
+			destructiveHint: readMeta(proc).meta.risk === 'high',
+			idempotentHint: undefined,
+			openWorldHint: false
+		}),
+		title: (proc) => readMeta(proc).summary,
+		context: ({ authInfo }) => {
+			const typed: AuthInfoV1 | undefined = authInfo
+			void typed
+			return {}
+		}
+	}
+)
+registerMcpToolsV2(
+	mcpServerV2,
+	{ foreign },
+	{
+		filter: () => true,
+		annotations: () => ({ readOnlyHint: true, destructiveHint: false }),
+		title: () => 'Foreign tool',
+		context: () => ({})
+	}
+)
+registerPreparedMcpToolsV2(mcpServerV2, preparedV2, {
+	context: () => ({ tenant: 't1' })
+})
+registerMcpToolsV2(
+	mcpServerV2,
+	{ foreign },
+	{
+		filter: () => true,
+		// @ts-expect-error annotations hints must be booleans
+		annotations: () => ({ destructiveHint: 'yes' }),
+		context: () => ({})
+	}
+)
+registerMcpToolsV2(
+	mcpServerV2,
+	{ foreign },
+	{
+		filter: () => true,
+		// @ts-expect-error title must return string or undefined
+		title: () => 42,
+		context: () => ({})
+	}
+)
 const unknownError: unknown = new Error()
 if (hasOrpcErrorCode(unknownError, 'NOT_FOUND')) {
 	const code: 'NOT_FOUND' = unknownError.code

@@ -3,8 +3,17 @@ import {
 	type InferRouterInitialContext,
 	ORPCError
 } from '@orpc/server'
-import { EMPTY_OBJECT_SCHEMA, objectInputJsonSchema } from '../json-schema.js'
-import { listTools, type McpTool, type ProcedureFilter } from '../mcp.js'
+import {
+	EMPTY_OBJECT_SCHEMA,
+	objectInputJsonSchema,
+	objectOutputJsonSchema
+} from '../json-schema.js'
+import {
+	listTools,
+	type McpTool,
+	type McpToolAnnotations,
+	type ProcedureFilter
+} from '../mcp.js'
 import { isPromiseLike } from '../stream.js'
 import {
 	callProcedure,
@@ -12,7 +21,7 @@ import {
 	toolErrorText
 } from '../tool-errors.js'
 
-export type { McpTool }
+export type { McpTool, McpToolAnnotations }
 
 /** listTools options for an executable server: tool exposure is an explicit choice. */
 export type PrepareMcpToolsOptions = NonNullable<
@@ -21,21 +30,27 @@ export type PrepareMcpToolsOptions = NonNullable<
 	filter: ProcedureFilter
 }
 
-/** Text-only tool result: the shape both MCP SDK majors accept. */
+/** Text-only (with optional structuredContent) tool result: accepted by both MCP SDK majors. */
 export type TextToolResult = {
 	content: { type: 'text'; text: string }[]
+	structuredContent?: Record<string, unknown>
 	isError?: boolean
 }
 
 /** How a registered tool is called and how its outcome reads. */
-export type McpCallOptions<R extends AnyRouter, TResult> = ToolErrorOptions & {
+export type McpCallOptions<
+	R extends AnyRouter,
+	TResult,
+	TAuthInfo = unknown
+> = ToolErrorOptions & {
 	context: (request: {
 		name: string
 		signal: AbortSignal
+		authInfo?: TAuthInfo | undefined
 	}) => InferRouterInitialContext<R> | Promise<InferRouterInitialContext<R>>
 	/**
 	 * Per-caller tool filter, evaluated on `tools/list` (after resolving
-	 * `context` with `{ name: 'tools/list', signal }`) and enforced on
+	 * `context` with `{ name: 'tools/list', signal, authInfo? }`) and enforced on
 	 * `tools/call` before input validation. Hidden tools are omitted from
 	 * `tools/list` and answered as `Unknown tool` on `tools/call`.
 	 */
@@ -46,9 +61,13 @@ export type McpCallOptions<R extends AnyRouter, TResult> = ToolErrorOptions & {
 	formatResult?: (value: unknown, tool: McpTool) => TResult | Promise<TResult>
 }
 
-type ToolDescription = Omit<McpTool['config'], 'inputSchema'> & {
+type ToolDescription = {
 	name: string
+	title?: string
+	description?: string
 	inputSchema: Record<string, unknown> & { type: 'object' }
+	outputSchema?: Record<string, unknown> & { type: 'object' }
+	annotations: McpTool['config']['annotations']
 }
 
 /** Tools listed and converted once, then registered per server or request. */
@@ -56,6 +75,10 @@ export type PreparedMcpTools<R extends AnyRouter> = {
 	readonly router: R
 	readonly names: readonly string[]
 	readonly tools: readonly McpTool[]
+	/** @internal O(1) lookup by tool name for `tools/call`. */
+	readonly toolsByName: ReadonlyMap<string, McpTool>
+	/** @internal Tool names whose output schema is a top-level object. */
+	readonly structuredOutputs: ReadonlySet<string>
 	/** @internal The `tools/list` answer. */
 	readonly descriptions: readonly ToolDescription[]
 }
@@ -73,7 +96,10 @@ export function prepareMcpTools<R extends AnyRouter>(
 			'orpc-fn: MCP tools need a filter; tool exposure is an explicit choice'
 		)
 	const tools = listTools(router, options)
+	const toolsByName = new Map<string, McpTool>()
+	const structuredOutputs = new Set<string>()
 	const descriptions = tools.map((tool) => {
+		toolsByName.set(tool.name, tool)
 		const inputSchema = objectInputJsonSchema(
 			tool.config.inputSchema ?? EMPTY_OBJECT_SCHEMA
 		)
@@ -81,30 +107,66 @@ export function prepareMcpTools<R extends AnyRouter>(
 			throw new TypeError(
 				`orpc-fn: MCP tool ${tool.name} needs an object input`
 			)
+		const outputSchema = tool.config.outputSchema
+			? objectOutputJsonSchema(tool.config.outputSchema)
+			: undefined
+		if (outputSchema) structuredOutputs.add(tool.name)
 		// MCP requires a top-level object; object unions retain their constraints.
 		return {
 			name: tool.name,
-			...tool.config,
-			inputSchema: { ...inputSchema, type: 'object' as const }
+			...(tool.config.title === undefined ? {} : { title: tool.config.title }),
+			...(tool.config.description === undefined
+				? {}
+				: { description: tool.config.description }),
+			inputSchema: { ...inputSchema, type: 'object' as const },
+			...(outputSchema
+				? { outputSchema: { ...outputSchema, type: 'object' as const } }
+				: {}),
+			annotations: tool.config.annotations
 		}
 	})
 	return {
 		router,
 		names: tools.map((tool) => tool.name),
 		tools,
+		toolsByName,
+		structuredOutputs,
 		descriptions
 	}
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== 'object' || value === null || Array.isArray(value))
+		return false
+	const proto = Object.getPrototypeOf(value)
+	return proto === Object.prototype || proto === null
+}
+
+function stringifyMcpValue(value: unknown): string {
+	return typeof value === 'string'
+		? value
+		: (JSON.stringify(value, (_key, item) =>
+				typeof item === 'bigint' ? item.toString() : item
+			) ?? 'null')
+}
+
 /** Default protocol result: JSON/text. Provide formatResult for other MCP content. */
 export function formatMcpResult(value: unknown): TextToolResult {
-	const text =
-		typeof value === 'string'
-			? value
-			: (JSON.stringify(value, (_key, item) =>
-					typeof item === 'bigint' ? item.toString() : item
-				) ?? 'null')
-	return { content: [{ type: 'text', text }] }
+	return { content: [{ type: 'text', text: stringifyMcpValue(value) }] }
+}
+
+function formatDefaultMcpResult(
+	value: unknown,
+	includeStructuredContent: boolean
+): TextToolResult {
+	const text = stringifyMcpValue(value)
+	if (!includeStructuredContent || !isPlainObject(value)) {
+		return { content: [{ type: 'text', text }] }
+	}
+	const structuredContent: unknown = JSON.parse(text)
+	return isPlainObject(structuredContent)
+		? { content: [{ type: 'text', text }], structuredContent }
+		: { content: [{ type: 'text', text }] }
 }
 
 const errorResult = (text: string): TextToolResult => ({
@@ -112,20 +174,60 @@ const errorResult = (text: string): TextToolResult => ({
 	isError: true
 })
 
+/** @internal Accepts either a low-level `Server` or an `McpServer` wrapping `.server`. */
+export function unwrapMcpServer<TServer extends { setRequestHandler: unknown }>(
+	target: TServer | { readonly server: TServer }
+): TServer {
+	if (
+		typeof target === 'object' &&
+		target !== null &&
+		'setRequestHandler' in target &&
+		typeof target.setRequestHandler === 'function'
+	) {
+		return target
+	}
+	if (
+		typeof target === 'object' &&
+		target !== null &&
+		'server' in target &&
+		typeof target.server === 'object' &&
+		target.server !== null &&
+		typeof target.server.setRequestHandler === 'function'
+	) {
+		return target.server
+	}
+	throw new TypeError(
+		'orpc-fn: registerMcpTools expects an MCP Server or McpServer'
+	)
+}
+
 /** @internal SDK-independent `tools/list` and `tools/call` behind `orpc-fn/mcp/sdk` and `orpc-fn/mcp/server`. */
-export function createToolHandlers<R extends AnyRouter, TResult>(
+export function createToolHandlers<
+	R extends AnyRouter,
+	TResult,
+	TAuthInfo = unknown
+>(
 	prepared: PreparedMcpTools<R>,
-	options: McpCallOptions<R, TResult>
+	options: McpCallOptions<R, TResult, TAuthInfo>
 ) {
 	const { include } = options
 	if (include !== undefined && typeof include !== 'function')
 		throw new TypeError('orpc-fn: MCP include must be a function')
 
+	const resolveContext = (
+		name: string,
+		signal: AbortSignal,
+		authInfo: TAuthInfo | undefined
+	) =>
+		options.context(
+			authInfo === undefined ? { name, signal } : { name, signal, authInfo }
+		)
+
 	return {
-		list: async (signal: AbortSignal) => {
+		list: async (signal: AbortSignal, authInfo?: TAuthInfo) => {
 			if (!include) return { tools: [...prepared.descriptions] }
 			signal.throwIfAborted()
-			const context = await options.context({ name: 'tools/list', signal })
+			const context = await resolveContext('tools/list', signal, authInfo)
 			const tools: ToolDescription[] = []
 			for (let i = 0; i < prepared.tools.length; i++) {
 				signal.throwIfAborted()
@@ -139,15 +241,16 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 		call: async (
 			name: string,
 			args: Record<string, unknown> | undefined,
-			signal: AbortSignal
+			signal: AbortSignal,
+			authInfo?: TAuthInfo
 		): Promise<TResult | TextToolResult> => {
-			const tool = prepared.tools.find((tool) => tool.name === name)
+			const tool = prepared.toolsByName.get(name)
 			if (!tool) return errorResult(`Unknown tool: ${name}`)
 			try {
 				signal.throwIfAborted()
 				let context: InferRouterInitialContext<R> | undefined
 				if (include) {
-					const resolved = await options.context({ name: tool.name, signal })
+					const resolved = await resolveContext(tool.name, signal, authInfo)
 					const allowed = include(tool, resolved)
 					if (!(isPromiseLike(allowed) ? await allowed : allowed)) {
 						return errorResult(`Unknown tool: ${name}`)
@@ -164,7 +267,7 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 					})
 				}
 				if (!include) {
-					context = await options.context({ name: tool.name, signal })
+					context = await resolveContext(tool.name, signal, authInfo)
 				}
 				const result = await callProcedure(
 					tool.procedure,
@@ -173,7 +276,13 @@ export function createToolHandlers<R extends AnyRouter, TResult>(
 					'mcp',
 					signal
 				)
-				return await (options.formatResult ?? formatMcpResult)(result, tool)
+				if (options.formatResult) {
+					return await options.formatResult(result, tool)
+				}
+				return formatDefaultMcpResult(
+					result,
+					prepared.structuredOutputs.has(tool.name)
+				)
 			} catch (error) {
 				if (signal.aborted) throw error
 				return errorResult(toolErrorText(error, tool.name, options))
