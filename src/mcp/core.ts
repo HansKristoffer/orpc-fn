@@ -23,6 +23,16 @@ import {
 
 export type { McpTool, McpToolAnnotations }
 
+/** Progress payload emitted via MCP `notifications/progress`. */
+export type McpProgressUpdate = {
+	progress: number
+	total?: number | undefined
+	message?: string | undefined
+}
+
+/** Sends a `notifications/progress` update for the active `tools/call` request. */
+export type McpProgressReporter = (update: McpProgressUpdate) => Promise<void>
+
 /** listTools options for an executable server: tool exposure is an explicit choice. */
 export type PrepareMcpToolsOptions = NonNullable<
 	Parameters<typeof listTools>[1]
@@ -47,6 +57,7 @@ export type McpCallOptions<
 		name: string
 		signal: AbortSignal
 		authInfo?: TAuthInfo | undefined
+		progress?: McpProgressReporter | undefined
 	}) => InferRouterInitialContext<R> | Promise<InferRouterInitialContext<R>>
 	/**
 	 * Per-caller tool filter, evaluated on `tools/list` (after resolving
@@ -59,6 +70,13 @@ export type McpCallOptions<
 		context: InferRouterInitialContext<R>
 	) => boolean | Promise<boolean>
 	formatResult?: (value: unknown, tool: McpTool) => TResult | Promise<TResult>
+	/**
+	 * Emit periodic `notifications/progress` heartbeats while a `tools/call`
+	 * runs, keeping MCP clients with `resetTimeoutOnProgress` alive on slow
+	 * tools. Only active when the client supplies `_meta.progressToken`. Pass a
+	 * positive millisecond interval (e.g. `10_000`); omit or pass `0` to disable.
+	 */
+	progressHeartbeatMs?: number
 }
 
 type ToolDescription = {
@@ -201,6 +219,35 @@ export function unwrapMcpServer<TServer extends { setRequestHandler: unknown }>(
 	)
 }
 
+/** @internal Wraps an SDK-specific notification sender into an {@link McpProgressReporter}. */
+export function makeProgressReporter(
+	progressToken: string | number | undefined,
+	notify:
+		| ((notification: {
+				method: 'notifications/progress'
+				params: {
+					progressToken: string | number
+					progress: number
+					total?: number
+					message?: string
+				}
+		  }) => Promise<void>)
+		| undefined
+): McpProgressReporter | undefined {
+	if (progressToken === undefined || !notify) return undefined
+	return async ({ progress, total, message }) => {
+		await notify({
+			method: 'notifications/progress',
+			params: {
+				progressToken,
+				progress,
+				...(total === undefined ? {} : { total }),
+				...(message === undefined ? {} : { message })
+			}
+		})
+	}
+}
+
 /** @internal SDK-independent `tools/list` and `tools/call` behind `orpc-fn/mcp/sdk` and `orpc-fn/mcp/server`. */
 export function createToolHandlers<
 	R extends AnyRouter,
@@ -210,18 +257,32 @@ export function createToolHandlers<
 	prepared: PreparedMcpTools<R>,
 	options: McpCallOptions<R, TResult, TAuthInfo>
 ) {
-	const { include } = options
+	const { include, progressHeartbeatMs } = options
 	if (include !== undefined && typeof include !== 'function')
 		throw new TypeError('orpc-fn: MCP include must be a function')
+	if (
+		progressHeartbeatMs !== undefined &&
+		(typeof progressHeartbeatMs !== 'number' ||
+			!Number.isFinite(progressHeartbeatMs) ||
+			progressHeartbeatMs < 0)
+	) {
+		throw new TypeError(
+			'orpc-fn: MCP progressHeartbeatMs must be a non-negative finite number'
+		)
+	}
 
 	const resolveContext = (
 		name: string,
 		signal: AbortSignal,
-		authInfo: TAuthInfo | undefined
+		authInfo: TAuthInfo | undefined,
+		progress?: McpProgressReporter
 	) =>
-		options.context(
-			authInfo === undefined ? { name, signal } : { name, signal, authInfo }
-		)
+		options.context({
+			name,
+			signal,
+			...(authInfo === undefined ? {} : { authInfo }),
+			...(progress === undefined ? {} : { progress })
+		})
 
 	return {
 		list: async (signal: AbortSignal, authInfo?: TAuthInfo) => {
@@ -242,15 +303,28 @@ export function createToolHandlers<
 			name: string,
 			args: Record<string, unknown> | undefined,
 			signal: AbortSignal,
-			authInfo?: TAuthInfo
+			authInfo?: TAuthInfo,
+			progress?: McpProgressReporter
 		): Promise<TResult | TextToolResult> => {
 			const tool = prepared.toolsByName.get(name)
 			if (!tool) return errorResult(`Unknown tool: ${name}`)
+			let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+			const stopHeartbeat = () => {
+				if (heartbeatTimer !== undefined) {
+					clearInterval(heartbeatTimer)
+					heartbeatTimer = undefined
+				}
+			}
 			try {
 				signal.throwIfAborted()
 				let context: InferRouterInitialContext<R> | undefined
 				if (include) {
-					const resolved = await resolveContext(tool.name, signal, authInfo)
+					const resolved = await resolveContext(
+						tool.name,
+						signal,
+						authInfo,
+						progress
+					)
 					const allowed = include(tool, resolved)
 					if (!(isPromiseLike(allowed) ? await allowed : allowed)) {
 						return errorResult(`Unknown tool: ${name}`)
@@ -267,7 +341,34 @@ export function createToolHandlers<
 					})
 				}
 				if (!include) {
-					context = await resolveContext(tool.name, signal, authInfo)
+					context = await resolveContext(tool.name, signal, authInfo, progress)
+				}
+				if (
+					progress &&
+					progressHeartbeatMs !== undefined &&
+					progressHeartbeatMs > 0 &&
+					!signal.aborted
+				) {
+					let tick = 0
+					heartbeatTimer = setInterval(() => {
+						if (signal.aborted) {
+							stopHeartbeat()
+							return
+						}
+						tick++
+						void progress({
+							progress: tick,
+							message: `Running ${tool.name}…`
+						}).catch(() => {})
+					}, progressHeartbeatMs)
+					if (
+						typeof heartbeatTimer === 'object' &&
+						'unref' in heartbeatTimer &&
+						typeof heartbeatTimer.unref === 'function'
+					) {
+						heartbeatTimer.unref()
+					}
+					signal.addEventListener('abort', stopHeartbeat, { once: true })
 				}
 				const result = await callProcedure(
 					tool.procedure,
@@ -286,6 +387,9 @@ export function createToolHandlers<
 			} catch (error) {
 				if (signal.aborted) throw error
 				return errorResult(toolErrorText(error, tool.name, options))
+			} finally {
+				stopHeartbeat()
+				signal.removeEventListener('abort', stopHeartbeat)
 			}
 		}
 	}

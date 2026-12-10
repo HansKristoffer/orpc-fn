@@ -8,6 +8,7 @@ import {
 import type { AnyRouter } from '@orpc/server'
 import {
 	createToolHandlers,
+	makeProgressReporter,
 	type McpCallOptions,
 	type PreparedMcpTools,
 	type PrepareMcpToolsOptions,
@@ -17,6 +18,8 @@ import {
 
 export {
 	formatMcpResult,
+	type McpProgressReporter,
+	type McpProgressUpdate,
 	type McpTool,
 	type McpToolAnnotations,
 	prepareMcpTools,
@@ -68,7 +71,11 @@ export function registerPreparedMcpTools<R extends AnyRouter>(
 			request.params.name,
 			request.params.arguments,
 			extra.signal,
-			extra.authInfo
+			extra.authInfo,
+			makeProgressReporter(
+				request.params._meta?.progressToken,
+				extra.sendNotification
+			)
 		)
 	)
 	return tools.names

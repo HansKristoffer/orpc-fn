@@ -505,3 +505,114 @@ test('MCP SDK v2 emits outputSchema, structuredContent, title and full annotatio
 		await customMcp.close()
 	}
 })
+
+test('MCP SDK v2 emits progress heartbeats and passes progress reporter to context', async () => {
+	const { fn } = createFn({
+		procedures: {
+			public: os.$context<{
+				report?:
+					| ((update: {
+							progress: number
+							total?: number
+							message?: string
+					  }) => Promise<void>)
+					| undefined
+			}>()
+		},
+		default: 'public',
+		logger: () => quiet
+	})
+	const slow = fn({
+		name: 'slow.job',
+		handler: async () => {
+			await new Promise((resolve) => setTimeout(resolve, 90))
+			return 'done'
+		}
+	})
+	const stepped = fn({
+		name: 'stepped.job',
+		handler: async ({ context }) => {
+			await context.report?.({ progress: 1, total: 2, message: 'halfway' })
+			await context.report?.({ progress: 2, total: 2, message: 'finished' })
+			return 'ok'
+		}
+	})
+
+	const mcp = new McpServer(
+		{ name: 'progress-test', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	expect(() =>
+		registerMcpTools(
+			mcp,
+			{ slow },
+			{
+				filter: () => true,
+				context: () => ({}),
+				progressHeartbeatMs: -1
+			}
+		)
+	).toThrow(TypeError)
+
+	registerMcpTools(
+		mcp,
+		{ slow, stepped },
+		{
+			filter: () => true,
+			context: ({ progress }) => ({ report: progress }),
+			progressHeartbeatMs: 25
+		}
+	)
+	const client = await connect(mcp)
+	try {
+		const heartbeatEvents: Array<{
+			progress: number
+			message?: string | undefined
+		}> = []
+		const slowResult = await client.callTool(
+			{ name: 'slow-job' },
+			{
+				timeout: 60,
+				resetTimeoutOnProgress: true,
+				onprogress: (p) => {
+					heartbeatEvents.push({ progress: p.progress, message: p.message })
+				}
+			}
+		)
+		expect(slowResult.content).toEqual([{ type: 'text', text: 'done' }])
+		expect(heartbeatEvents.length).toBeGreaterThanOrEqual(2)
+		expect(heartbeatEvents[0]).toEqual({
+			progress: 1,
+			message: 'Running slow-job…'
+		})
+
+		const countAfterFinish = heartbeatEvents.length
+		await new Promise((resolve) => setTimeout(resolve, 60))
+		expect(heartbeatEvents.length).toBe(countAfterFinish)
+
+		const customEvents: Array<{
+			progress: number
+			total?: number | undefined
+			message?: string | undefined
+		}> = []
+		await client.callTool(
+			{ name: 'stepped-job' },
+			{
+				onprogress: (p) => {
+					customEvents.push({
+						progress: p.progress,
+						total: p.total,
+						message: p.message
+					})
+				}
+			}
+		)
+		expect(customEvents).toEqual([
+			{ progress: 1, total: 2, message: 'halfway' },
+			{ progress: 2, total: 2, message: 'finished' }
+		])
+	} finally {
+		await client.close()
+		await mcp.close()
+	}
+})
