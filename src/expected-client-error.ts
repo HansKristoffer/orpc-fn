@@ -4,6 +4,7 @@ import { COMMON_ERROR_STATUSES } from './compatibility.js'
 // ponytail: one set per package copy; apps with two installed copies of
 // orpc-fn must still pass isExpectedError to mountOrpc and the tool adapters.
 const classifiedExpected = new WeakSet<object>()
+const classifiedAborted = new WeakSet<object>()
 
 function ownStatus(
 	map: Record<string, number> | undefined,
@@ -58,7 +59,8 @@ export function isExpectedClientError(error: unknown): boolean {
 /** @internal `isExpectedClientError` under an adapter's `errorStatusMap`. */
 export function isExpectedWithStatusMap(
 	error: unknown,
-	statusMap?: Record<string, number>
+	statusMap?: Record<string, number>,
+	signal?: AbortSignal
 ): boolean {
 	if (error instanceof ORPCError && statusOf(error.code, statusMap) < 500)
 		return true
@@ -68,12 +70,17 @@ export function isExpectedWithStatusMap(
 		classifiedExpected.has(error)
 	)
 		return true
-	return isAbortError(error)
+	return isAbortError(error, signal)
 }
 
 /** @internal Remembers that the factory's `isExpectedError` accepted `error`. */
 export function markExpected(error: unknown): void {
 	if (typeof error === 'object' && error !== null) classifiedExpected.add(error)
+}
+
+/** @internal Remembers that a `fn()` invocation classified `error` as aborted. */
+export function markAborted(error: unknown): void {
+	if (typeof error === 'object' && error !== null) classifiedAborted.add(error)
 }
 
 /**
@@ -99,10 +106,24 @@ export function classifyExpected(
 	}
 }
 
-function isAbortError(error: unknown): boolean {
-	return (
-		typeof error === 'object' &&
-		error !== null &&
-		(error as { name?: unknown }).name === 'AbortError'
-	)
+/**
+ * True when `error` represents cancellation: an `AbortError`, an error a
+ * `fn()` invocation previously classified as aborted, or (when `signal` is
+ * aborted) `signal.reason` itself. `ORPCError` and `TimeoutError` are excluded
+ * so explicit RPC errors and timeouts keep their own classification.
+ * Never throws.
+ */
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+	try {
+		if (error instanceof ORPCError) return false
+		if (typeof error === 'object' && error !== null) {
+			const name = (error as { name?: unknown }).name
+			if (name === 'AbortError') return true
+			if (name === 'TimeoutError') return false
+			if (classifiedAborted.has(error)) return true
+		}
+		return Boolean(signal?.aborted && Object.is(error, signal.reason))
+	} catch {
+		return false
+	}
 }

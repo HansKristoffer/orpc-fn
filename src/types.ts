@@ -677,12 +677,17 @@ export interface Fn<TDef extends FnDefinition> {
 	>
 }
 
+/** How a procedure (or stream) settled: success, expected caller error, cancellation, or server defect. */
+export type FnOutcome = 'success' | 'expected' | 'aborted' | 'defect'
+
 /** What `fn.completed` reports, and what `onCompleted` receives. */
 export type FnCompletedEvent<TContext = unknown, TSpan = SpanLike> = {
 	name: string
 	procedure: string
 	durationMs: number
 	success: boolean
+	/** How the call settled: `'success'`, `'expected'` (caller error), `'aborted'` (cancelled), or `'defect'`. */
+	outcome: FnOutcome
 	/** False when authentication or input validation prevented handler execution. */
 	handlerStarted: boolean
 	error: unknown

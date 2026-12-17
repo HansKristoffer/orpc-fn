@@ -4,6 +4,7 @@ import {
 	onStreamEnd,
 	type StreamScope
 } from './stream.js'
+import type { FnOutcome } from './types.js'
 
 /** Attribute values accepted by OpenTelemetry spans. */
 export type AttributeValue = string | number | boolean
@@ -59,21 +60,31 @@ export type SpanOf<TOtel> =
 /** Called once when a span's work is done, before the span ends. */
 type OnSettled = (span: SpanLike | undefined, ...error: [] | [unknown]) => void
 
+type SignalSource = AbortSignal | ((error: unknown) => AbortSignal | undefined)
+
+function resolveSignal(
+	source: SignalSource | undefined,
+	error: unknown
+): AbortSignal | undefined {
+	return typeof source === 'function' ? source(error) : source
+}
+
 export type Tracing = {
 	/** True when an OpenTelemetry tracer is configured. */
 	readonly enabled: boolean
 	/**
-	 * Run `fn` inside an active span: OK when it resolves, ERROR when it throws,
-	 * ended either way. When `fn` resolves to a stream, the span stays open -
-	 * and active for each step of the stream - until the stream ends.
-	 * `onSettled` runs once at that point, before the span ends. Without
-	 * OpenTelemetry `span` is undefined and `onSettled` still runs.
+	 * Run `fn` inside an active span: OK when it resolves, ERROR on defects,
+	 * unset on expected errors and aborts, ended either way. When `fn` resolves
+	 * to a stream, the span stays open - and active for each step of the stream -
+	 * until the stream ends. `onSettled` runs once at that point, before the span
+	 * ends. Without OpenTelemetry `span` is undefined and `onSettled` still runs.
 	 */
 	inSpan<T>(
 		name: string,
 		kind: 'INTERNAL' | 'SERVER' | 'PRODUCER',
 		fn: (span: SpanLike | undefined) => Promise<T>,
-		onSettled?: OnSettled
+		onSettled?: OnSettled,
+		signal?: SignalSource
 	): Promise<T>
 	/** Start a span that the caller ends with `end` (long-lived streams). */
 	startSpan(
@@ -81,8 +92,12 @@ export type Tracing = {
 		kind: 'SERVER',
 		attributes: Record<string, AttributeValue>
 	): SpanLike | undefined
-	/** Set OK, or ERROR with `error`, and end the span. */
-	end(span: SpanLike | undefined, error?: unknown): void
+	/** Set OK, or ERROR for defects (unset for expected errors and aborts), and end the span. */
+	end(
+		span: SpanLike | undefined,
+		error?: unknown,
+		options?: { signal?: AbortSignal | undefined }
+	): void
 }
 
 function makeStreamScope(otel: OtelApiLike, active: unknown): StreamScope {
@@ -117,7 +132,8 @@ async function runInSpan<T>(
 	span: SpanLike | undefined,
 	onSettled: OnSettled | undefined,
 	end: Tracing['end'],
-	scope?: StreamScope
+	scope?: StreamScope,
+	signal?: SignalSource
 ): Promise<T> {
 	const settle = (...error: [] | [unknown]) => {
 		if (onSettled) {
@@ -127,7 +143,16 @@ async function runInSpan<T>(
 				/* Telemetry callbacks cannot replace the original result. */
 			}
 		}
-		end(span, ...error)
+		if (error.length === 0) {
+			end(span)
+		} else {
+			const resolvedSignal = resolveSignal(signal, error[0])
+			if (resolvedSignal !== undefined) {
+				end(span, error[0], { signal: resolvedSignal })
+			} else {
+				end(span, error[0])
+			}
+		}
 	}
 	let result: T
 	try {
@@ -156,12 +181,15 @@ export const NOOP_TRACING: Tracing = {
 export function createTracing(
 	otel: OtelApiLike | undefined,
 	/**
-	 * Errors the caller drives (4xx, aborts). Their span keeps an unset status
-	 * and no exception event, as OpenTelemetry asks of server spans, so the
-	 * caller's text stays out of the trace; `fn.error_code` still names them.
-	 * Must not throw.
+	 * Classifies an error as `'expected'`, `'aborted'`, or `'defect'`.
+	 * Expected errors and aborts keep an unset span status and no exception
+	 * event, as OpenTelemetry asks of server spans, so caller text stays out of
+	 * the trace; aborts set `fn.aborted = true`. Must not throw.
 	 */
-	isExpectedError: (error: unknown) => boolean
+	classifyError: (
+		error: unknown,
+		signal?: AbortSignal
+	) => Exclude<FnOutcome, 'success'>
 ): Tracing {
 	if (!otel) return NOOP_TRACING
 	let tracer: TracerLike<SpanLike> | undefined
@@ -173,20 +201,25 @@ export function createTracing(
 	if (!tracer) return NOOP_TRACING
 
 	const activeTracer = tracer
-	const end: Tracing['end'] = (span, ...error) => {
+	const end: Tracing['end'] = (span, ...args) => {
 		if (!span) return
 		const safeSpan = protectSpan(span)
-		if (error.length === 0) {
+		if (args.length === 0) {
 			safeSpan.setStatus({ code: otel.SpanStatusCode.OK })
 		} else {
-			const code = errorCodeOf(error[0])
+			const error = args[0]
+			const signal = args[1]?.signal
+			const code = errorCodeOf(error)
 			if (code !== undefined) safeSpan.setAttribute('fn.error_code', code)
-			if (!isExpectedError(error[0])) {
+			const outcome = classifyError(error, signal)
+			if (outcome === 'aborted') {
+				safeSpan.setAttribute('fn.aborted', true)
+			} else if (outcome === 'defect') {
 				safeSpan.setStatus({
 					code: otel.SpanStatusCode.ERROR,
-					message: errorMessageOf(error[0])
+					message: errorMessageOf(error)
 				})
-				if (error[0] instanceof Error) safeSpan.recordException(error[0])
+				if (error instanceof Error) safeSpan.recordException(error)
 			}
 		}
 		safeSpan.end()
@@ -194,7 +227,7 @@ export function createTracing(
 
 	return {
 		enabled: true,
-		inSpan(name, kind, fn, onSettled) {
+		inSpan(name, kind, fn, onSettled, signal) {
 			let started: ReturnType<typeof fn> | undefined
 			try {
 				return activeTracer.startActiveSpan(
@@ -212,13 +245,16 @@ export function createTracing(
 							span ? protectSpan(span) : undefined,
 							onSettled,
 							end,
-							scope
+							scope,
+							signal
 						)
 						return started
 					}
 				)
 			} catch {
-				return started ?? runInSpan(fn, undefined, onSettled, end)
+				return (
+					started ?? runInSpan(fn, undefined, onSettled, end, undefined, signal)
+				)
 			}
 		},
 		startSpan(name, kind, attributes) {

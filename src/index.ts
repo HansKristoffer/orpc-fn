@@ -38,6 +38,7 @@ export {
 } from './create-fn.js'
 export {
 	errorStatusOf,
+	isAbortError,
 	isExpectedClientError
 } from './expected-client-error.js'
 export {
@@ -77,6 +78,7 @@ export type {
 	FnCompletedEvent,
 	FnContext,
 	FnDefinition,
+	FnOutcome,
 	FnProcedure,
 	FnRouteAudit,
 	FnRouteBase,

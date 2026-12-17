@@ -50,11 +50,17 @@ export function createBoundCall<TContext>(
 	return ((procedure: AnyProcedure, input: unknown) => {
 		const stored = readStoredFnMeta(procedure) as StoredFnMeta | undefined
 		const name = stored?.name ?? 'unknown_procedure'
-		return tracing.inSpan(`call: ${name}`, 'INTERNAL', async (span) => {
-			signal?.throwIfAborted()
-			span?.setAttribute('rpc.method', name)
-			options ??= signal ? { context, signal } : { context }
-			return call(procedure, input, options)
-		})
+		return tracing.inSpan(
+			`call: ${name}`,
+			'INTERNAL',
+			async (span) => {
+				signal?.throwIfAborted()
+				span?.setAttribute('rpc.method', name)
+				options ??= signal ? { context, signal } : { context }
+				return call(procedure, input, options)
+			},
+			undefined,
+			signal
+		)
 	}) as BoundCall<TContext>
 }

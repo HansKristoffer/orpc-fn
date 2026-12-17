@@ -36,6 +36,7 @@ import { COMMON_ERROR_STATUSES } from '../compatibility.js'
 import {
 	classifyExpected,
 	errorStatusOf,
+	isAbortError,
 	isExpectedWithStatusMap
 } from '../expected-client-error.js'
 import {
@@ -275,7 +276,8 @@ export type HandlerConfig<R extends AnyRouter> = {
 	/**
 	 * Default: `isExpectedClientError` under `errorStatusMap`, which also
 	 * accepts any error the route's `createFn({ isExpectedError })` classified
-	 * as expected.
+	 * as expected. Cancellations (`isAbortError`) are always skipped ahead of
+	 * this rule.
 	 */
 	isExpectedError?: (error: unknown) => boolean
 }
@@ -832,9 +834,17 @@ export function createMounts<R extends AnyRouter, H>(
 	)
 	const report = (
 		error: unknown,
-		{ request }: { request: { url: string; method: string } }
+		{
+			request
+		}: {
+			request: {
+				url: string
+				method: string
+				signal?: AbortSignal | undefined
+			}
+		}
 	) => {
-		if (isExpectedError(error)) return
+		if (isAbortError(error, request.signal) || isExpectedError(error)) return
 		try {
 			options.onError?.(error, {
 				url: pathnameOf(request.url),

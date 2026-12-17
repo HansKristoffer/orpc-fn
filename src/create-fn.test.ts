@@ -11,7 +11,13 @@ import {
 	readMeta,
 	user
 } from '../tests/fixture.js'
-import { createFn, isExpectedClientError, readFnMeta } from './index.js'
+import {
+	createFn,
+	type FnOutcome,
+	isAbortError,
+	isExpectedClientError,
+	readFnMeta
+} from './index.js'
 import { memoryTransport } from './live/memory.js'
 import { hasTag, listTools } from './mcp.js'
 
@@ -894,6 +900,184 @@ describe('expected errors in logs and spans', () => {
 			expect(await call(route, undefined).catch((error) => error)).toBe(hostile)
 		}
 		expect(lines.map(([level]) => level)).toEqual(['error', 'error'])
+	})
+
+	test('separates aborted cancellations from expected errors and defects across logs, spans and nested calls', async () => {
+		const { lines, logger, spans, fakeOtel } = capture()
+		const outcomes: Array<{
+			name: string
+			success: boolean
+			outcome: FnOutcome
+		}> = []
+		const { fn } = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger,
+			otel: fakeOtel,
+			errorMessages: 'unexpected',
+			// Custom rule that only knows about DomainError — aborts still classify as 'aborted'.
+			isExpectedError: (error) =>
+				error instanceof ORPCError && error.code === 'NOT_FOUND',
+			onCompleted: ({ name, success, outcome }) => {
+				outcomes.push({ name, success, outcome })
+			}
+		})
+
+		const child = fn({
+			name: 'doc.child',
+			handler: () => 'ok'
+		})
+		const parent = fn({
+			name: 'doc.parent',
+			handler: ({ call: nestedCall }) => nestedCall(child, undefined)
+		})
+		const ok = fn({ name: 'doc.ok', handler: () => 'ok' })
+		const missing = fn({
+			name: 'doc.missing',
+			handler: () => {
+				throw new ORPCError('NOT_FOUND', { message: 'hidden' })
+			}
+		})
+		const timedOut = fn({
+			name: 'doc.timeout',
+			handler: ({ signal }) => {
+				signal?.throwIfAborted()
+				return 'ok'
+			}
+		})
+		const crashedWhileAborted = fn({
+			name: 'doc.crashAborted',
+			handler: () => {
+				throw new Error('db down')
+			}
+		})
+
+		await call(ok, undefined)
+		await call(missing, undefined).catch(() => {})
+
+		// Custom object abort reason propagated through nested call().
+		const objectReason = new Error('user navigated away')
+		const acObj = new AbortController()
+		acObj.abort(objectReason)
+		expect(
+			await call(parent, undefined, { signal: acObj.signal }).catch((e) => e)
+		).toBe(objectReason)
+
+		// Primitive abort reason.
+		const acPrim = new AbortController()
+		acPrim.abort('client_left')
+		expect(
+			await call(timedOut, undefined, { signal: acPrim.signal }).catch((e) => e)
+		).toBe('client_left')
+
+		// TimeoutError on an aborted signal stays a defect.
+		const timeoutErr = new DOMException('timed out', 'TimeoutError')
+		const acTimeout = new AbortController()
+		acTimeout.abort(timeoutErr)
+		expect(
+			await call(timedOut, undefined, { signal: acTimeout.signal }).catch(
+				(e) => e
+			)
+		).toBe(timeoutErr)
+
+		// Unrelated crash thrown while signal is aborted stays a defect.
+		const acCrash = new AbortController()
+		acCrash.abort()
+		expect(
+			await call(crashedWhileAborted, undefined, {
+				signal: acCrash.signal
+			}).catch((e) => e)
+		).toBeInstanceOf(Error)
+
+		expect(outcomes).toEqual([
+			{ name: 'doc.ok', success: true, outcome: 'success' },
+			{ name: 'doc.missing', success: false, outcome: 'expected' },
+			{ name: 'doc.parent', success: false, outcome: 'aborted' },
+			{ name: 'doc.timeout', success: false, outcome: 'aborted' },
+			{ name: 'doc.timeout', success: false, outcome: 'defect' },
+			{ name: 'doc.crashAborted', success: false, outcome: 'defect' }
+		])
+
+		// Log levels and statuses: info/success, warn/failed, info/aborted (×2), error/failed (×2).
+		expect(lines.map(([level, attrs]) => [level, attrs?.status])).toEqual([
+			['info', 'success'],
+			['warn', 'failed'],
+			['info', 'aborted'],
+			['info', 'aborted'],
+			['error', 'failed'],
+			['error', 'failed']
+		])
+		// errorMessages: 'unexpected' hides messages on expected errors AND aborts, keeps them on defects.
+		expect(lines[2]?.[1]).not.toHaveProperty('error_message')
+		expect(lines[3]?.[1]).not.toHaveProperty('error_message')
+		expect(lines[4]?.[1]).toMatchObject({ error_message: 'timed out' })
+		expect(lines[5]?.[1]).toMatchObject({ error_message: 'db down' })
+
+		// Spans: both parent SERVER span and child `call: doc.child` INTERNAL span mark fn.aborted with unset status.
+		const parentSpan = spans.find((s) => s.name === 'doc.parent')
+		const childCallSpan = spans.find((s) => s.name === 'call: doc.child')
+		expect(parentSpan?.status).toBeUndefined()
+		expect(parentSpan?.exceptions).toBe(0)
+		expect(parentSpan?.attributes['fn.aborted']).toBe(true)
+		expect(childCallSpan?.status).toBeUndefined()
+		expect(childCallSpan?.exceptions).toBe(0)
+		expect(childCallSpan?.attributes['fn.aborted']).toBe(true)
+
+		// Primitive abort span also stays unset with fn.aborted = true.
+		const timeoutSpans = spans.filter((s) => s.name === 'doc.timeout')
+		expect(timeoutSpans[0]?.status).toBeUndefined()
+		expect(timeoutSpans[0]?.exceptions).toBe(0)
+		expect(timeoutSpans[0]?.attributes['fn.aborted']).toBe(true)
+		// TimeoutError span is a real ERROR defect.
+		expect(timeoutSpans[1]?.status).toEqual({
+			code: otel.SpanStatusCode.ERROR,
+			message: 'timed out'
+		})
+		expect(timeoutSpans[1]?.exceptions).toBe(1)
+
+		// Factory remembered the custom abort reason across boundaries.
+		expect(isAbortError(objectReason)).toBe(true)
+		expect(isExpectedClientError(objectReason)).toBe(true)
+		expect(isAbortError(new Error('unrelated'))).toBe(false)
+	})
+
+	test('default logger stays silent on aborted calls and respects middleware-overridden signals', async () => {
+		const warnSpy = mock(() => {})
+		const errorSpy = mock(() => {})
+		const originalWarn = console.warn
+		const originalError = console.error
+		console.warn = warnSpy
+		console.error = errorSpy
+		try {
+			const innerController = new AbortController()
+			const innerReason = new Error('inner cancelled')
+			const derivedBuilder = os.use(({ next }) =>
+				next({ signal: innerController.signal })
+			)
+			const outcomes: FnOutcome[] = []
+			const { fn } = createFn({
+				procedures: { derived: derivedBuilder },
+				default: 'derived',
+				onCompleted: ({ outcome }) => {
+					outcomes.push(outcome)
+				}
+			})
+			const route = fn({
+				name: 'doc.derivedAbort',
+				handler: ({ signal }) => {
+					innerController.abort(innerReason)
+					signal?.throwIfAborted()
+					return 'ok'
+				}
+			})
+			expect(await call(route, undefined).catch((e) => e)).toBe(innerReason)
+			expect(outcomes).toEqual(['aborted'])
+			expect(warnSpy).not.toHaveBeenCalled()
+			expect(errorSpy).not.toHaveBeenCalled()
+		} finally {
+			console.warn = originalWarn
+			console.error = originalError
+		}
 	})
 })
 

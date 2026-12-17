@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
+import { TimeoutError } from '@orpc/client'
 import { ORPCError } from '@orpc/server'
 import {
 	errorStatusOf,
+	isAbortError,
 	isExpectedClientError
 } from './expected-client-error.js'
 
@@ -58,5 +60,56 @@ describe('errorStatusOf', () => {
 	test('any other thrown value answers 500', () => {
 		expect(errorStatusOf(new Error('db down'))).toBe(500)
 		expect(errorStatusOf(undefined)).toBe(500)
+	})
+})
+
+describe('isAbortError', () => {
+	test('accepts DOMException AbortError and objects named AbortError', () => {
+		expect(
+			isAbortError(new DOMException('The connection was closed.', 'AbortError'))
+		).toBe(true)
+		const named = new Error('stopped')
+		named.name = 'AbortError'
+		expect(isAbortError(named)).toBe(true)
+	})
+
+	test('matches custom object and primitive signal reasons when aborted', () => {
+		const objectReason = new Error('client navigated away')
+		const acObject = new AbortController()
+		expect(isAbortError(objectReason, acObject.signal)).toBe(false)
+		acObject.abort(objectReason)
+		expect(isAbortError(objectReason, acObject.signal)).toBe(true)
+		expect(isAbortError(new Error('db down'), acObject.signal)).toBe(false)
+
+		const acPrimitive = new AbortController()
+		acPrimitive.abort('client_left')
+		expect(isAbortError('client_left', acPrimitive.signal)).toBe(true)
+		expect(isAbortError('other', acPrimitive.signal)).toBe(false)
+	})
+
+	test('excludes TimeoutError and ORPCError even when passed as signal.reason', () => {
+		const domTimeout = new DOMException('timed out', 'TimeoutError')
+		const acDom = new AbortController()
+		acDom.abort(domTimeout)
+		expect(isAbortError(domTimeout, acDom.signal)).toBe(false)
+
+		const orpcTimeout = new TimeoutError('Request timed out after 50ms')
+		const acOrpcTimeout = new AbortController()
+		acOrpcTimeout.abort(orpcTimeout)
+		expect(isAbortError(orpcTimeout, acOrpcTimeout.signal)).toBe(false)
+
+		const rpcErr = new ORPCError('SERVICE_UNAVAILABLE')
+		const acRpc = new AbortController()
+		acRpc.abort(rpcErr)
+		expect(isAbortError(rpcErr, acRpc.signal)).toBe(false)
+	})
+
+	test('never throws for hostile error objects', () => {
+		const hostile = {
+			get name(): string {
+				throw new Error('broken getter')
+			}
+		}
+		expect(isAbortError(hostile)).toBe(false)
 	})
 })
