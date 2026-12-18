@@ -33,7 +33,9 @@ export type { InvalidationDomain, LiveConnectionStatus } from './realtime.js'
 export type SubscribeFn<TInput, TEvent> = (
 	input: TInput,
 	options: { signal: AbortSignal; context: typeof streamCall }
-) => Promise<AsyncIterable<TEvent>>
+	// `PromiseLike` (not `Promise`) so TypeScript 7.1+ infers `TEvent` from
+	// `Promise<AsyncGenerator<TEvent>>` through this type alias.
+) => PromiseLike<AsyncIterable<TEvent>>
 
 export type UseOrpcSubscriptionOptions<TInput, TEvent> = {
 	/** Run the stream (default: true). */
