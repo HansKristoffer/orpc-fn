@@ -23,7 +23,9 @@ import {
 } from './compatibility.js'
 import {
 	classifyExpected,
+	isAbortError,
 	isExpectedClientError,
+	markAborted,
 	markExpected
 } from './expected-client-error.js'
 import { createFnLive, fnLivePatch, type GuardRunner } from './live/fn-live.js'
@@ -73,6 +75,7 @@ import {
 	type Fn,
 	type FnCompletedEvent,
 	type FnDefinition,
+	type FnOutcome,
 	type Guard,
 	type GuardOptions,
 	type GuardParams,
@@ -266,12 +269,13 @@ export type CreateFnOptions<
 	/**
 	 * Errors that are the caller's fault: logged at `warn`, and their span keeps
 	 * an unset status. `mountOrpc` and the tool adapters follow it for errors
-	 * a route threw. Default: 4xx `ORPCError` or `AbortError`.
+	 * a route threw. Cancellations (`isAbortError`) are classified as `'aborted'`
+	 * ahead of this rule. Default: 4xx `ORPCError`.
 	 */
 	isExpectedError?: (error: unknown) => boolean
 	/**
-	 * `'unexpected'` leaves the message of expected errors out of `fn.completed`
-	 * (it was written for the caller and may name what they asked for);
+	 * `'unexpected'` leaves the message of expected errors and aborts out of
+	 * `fn.completed` (caller text may name what they asked for);
 	 * `error_code` and `error_type` stay. Default: `'all'`.
 	 */
 	errorMessages?: 'all' | 'unexpected'
@@ -540,14 +544,25 @@ export function createFn<
 		runtime.isExpectedError,
 		isExpectedClientError
 	)
-	const isExpectedError = (error: unknown) => {
+	const classifyError = (
+		error: unknown,
+		signal?: AbortSignal,
+		outerSignal?: AbortSignal
+	): Exclude<FnOutcome, 'success'> => {
+		if (
+			isAbortError(error, signal) ||
+			(outerSignal !== signal && isAbortError(error, outerSignal))
+		) {
+			markAborted(error)
+			return 'aborted'
+		}
 		const expected = classify(error)
 		// Only the app's own rule is remembered: adapters apply the default
 		// themselves, under their `errorStatusMap`.
 		if (expected && runtime.isExpectedError) markExpected(error)
-		return expected
+		return expected ? 'expected' : 'defect'
 	}
-	const tracing = createTracing(runtime.otel, isExpectedError)
+	const tracing = createTracing(runtime.otel, classifyError)
 	const defaultLogger = createDefaultLogger('fn')
 	const createLogger = (
 		scope: string,
@@ -616,6 +631,10 @@ export function createFn<
 		logger: FnLogger
 		input: unknown
 		context: unknown
+		/** Signal received by the outer middleware (before any builder middleware overrides it). */
+		outerSignal: AbortSignal | undefined
+		/** Effective signal observed by guards, extras and handler. */
+		signal: AbortSignal | undefined
 		/** The builder's middleware and input validation passed (`handlerStarted` in `fn.completed`). */
 		middlewarePassed: boolean
 		/** Guards and extras passed; the route's handler was called. */
@@ -865,6 +884,7 @@ export function createFn<
 			const overrides = context[EXTRAS_OVERRIDE] as object | undefined
 			state.context = context
 			state.input = params.input
+			if (signal !== undefined) state.signal = signal
 			state.middlewarePassed = true
 
 			if (runtime.spanAttributes) {
@@ -916,12 +936,17 @@ export function createFn<
 			durationMs: number,
 			span: SpanLike | undefined,
 			...error: [] | [unknown]
-		) =>
+		) => {
+			const outcome: FnOutcome =
+				error.length === 0
+					? 'success'
+					: classifyError(error[0], state.signal, state.outerSignal)
 			logCompleted(state.logger, {
 				name,
 				procedure: key,
 				durationMs,
-				success: error.length === 0,
+				success: outcome === 'success',
+				outcome,
 				error: error[0],
 				input: state.input,
 				context: state.context,
@@ -929,12 +954,13 @@ export function createFn<
 				meta,
 				handlerStarted: state.middlewarePassed
 			})
+		}
 
 		// Prepending middleware shifts oRPC's validation indexes, covering auth,
 		// input validation, output validation, and the final stream lifetime.
 		const decorated = decorateProcedure(
 			os
-				.use(async ({ context, next }) => {
+				.use(async ({ context, next, signal }) => {
 					const started = performance.now()
 					const ctxMap = context as Record<symbol, unknown>
 					const parentInvocation = ctxMap[INVOCATION] as Invocation | undefined
@@ -948,6 +974,8 @@ export function createFn<
 						logger: defaultLogger,
 						input: undefined,
 						context,
+						outerSignal: signal,
+						signal,
 						middlewarePassed: false,
 						handlerEntered: false,
 						audit: undefined
@@ -1042,7 +1070,11 @@ export function createFn<
 							span?.setAttribute('fn.duration_ms', durationMs)
 							if (success && !hasCompletedObserver) return
 							completed(state, durationMs, span, ...error)
-						}
+						},
+						(error) =>
+							state.signal?.aborted && Object.is(error, state.signal.reason)
+								? state.signal
+								: state.outerSignal
 					)
 					return { output: result, context }
 				})
@@ -1053,7 +1085,7 @@ export function createFn<
 	}
 
 	const logCompleted = (logger: FnLogger, event: FnCompletedEvent) => {
-		const { error, success } = event
+		const { error, outcome } = event
 		let extra: LogAttributes | undefined
 		if (runtime.onCompleted) {
 			let observedContext = event.context
@@ -1075,21 +1107,27 @@ export function createFn<
 				})
 			}
 		}
-		if (success && !hasCustomLogger) return
-		const expected = !success && isExpectedError(error)
-		const level = success ? 'info' : expected ? 'warn' : 'error'
+		if ((outcome === 'success' || outcome === 'aborted') && !hasCustomLogger)
+			return
+		const level =
+			outcome === 'defect' ? 'error' : outcome === 'expected' ? 'warn' : 'info'
 		const base: LogAttributes = extra ? { ...extra } : {}
 		base.event = 'fn.completed'
 		base.operation = event.name
 		base.procedure = event.procedure
 		base.duration_ms = event.durationMs
-		base.status = success ? 'success' : 'failed'
-		if (!success) {
+		base.status =
+			outcome === 'success'
+				? 'success'
+				: outcome === 'aborted'
+					? 'aborted'
+					: 'failed'
+		if (outcome !== 'success') {
 			Object.assign(
 				base,
 				errorAttributes(
 					error,
-					!(expected && runtime.errorMessages === 'unexpected')
+					!(outcome !== 'defect' && runtime.errorMessages === 'unexpected')
 				)
 			)
 		}

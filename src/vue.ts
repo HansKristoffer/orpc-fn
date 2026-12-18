@@ -197,7 +197,9 @@ export type OrpcSubscribeFn<TInput, TEvent, TOrpc = RegisteredOrpcUtils> = (
 ) => (
 	input: TInput,
 	options: { signal: AbortSignal; context: typeof streamCall }
-) => Promise<AsyncIterable<TEvent>>
+	// `PromiseLike` (not `Promise`) so TypeScript 7.1+ infers `TEvent` from
+	// `Promise<AsyncGenerator<TEvent>>` through this type alias.
+) => PromiseLike<AsyncIterable<TEvent>>
 
 export interface UseSubscriptionOptions<TEvent, TOrpc = RegisteredOrpcUtils> {
 	/** Start the stream on its own (default: true). With false, call `connect()`. */

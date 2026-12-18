@@ -12,7 +12,7 @@ import type { AddressInfo } from 'node:net'
 import zlib from 'node:zlib'
 import { createORPCClient } from '@orpc/client'
 import { ORPCError, os, type RouterClient } from '@orpc/server'
-import { CORSHandlerPlugin } from '@orpc/server/plugins'
+import { CORSHandlerPlugin, TimeoutHandlerPlugin } from '@orpc/server/plugins'
 import { z } from 'zod'
 import { captureBatch } from '../tests/batch.js'
 import { quiet } from '../tests/fixture.js'
@@ -1285,5 +1285,57 @@ describe('adapter-specific behaviour', () => {
 			server.closeAllConnections()
 			await new Promise<void>((resolve) => server.close(() => resolve()))
 		}
+	})
+
+	test('createFetchHandler skips onError on aborted requests (including custom reasons) but still reports TimeoutHandlerPlugin timeouts', async () => {
+		const slow = fn({
+			name: 'slow',
+			handler: ({ signal }) =>
+				new Promise<string>((_resolve, reject) => {
+					if (signal?.aborted) {
+						reject(signal.reason)
+						return
+					}
+					signal?.addEventListener('abort', () => reject(signal.reason), {
+						once: true
+					})
+				})
+		})
+		const onError = mock(
+			(_error: unknown, _request: { url: string; method: string }) => {}
+		)
+		const handler = createFetchHandler({
+			router: createRouter({ slow }),
+			rpcPrefix: '/rpc',
+			onError,
+			// Custom rule returning false: aborts are still skipped ahead of it.
+			isExpectedError: () => false,
+			plugins: [new TimeoutHandlerPlugin({ timeout: 30 })]
+		})
+
+		// 1. Client disconnects with a custom abort reason before timeout fires.
+		const customReason = new Error('browser closed tab')
+		const ac = new AbortController()
+		const abortedReq = new Request('http://test.local/rpc/slow', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({}),
+			signal: ac.signal
+		})
+		const abortedResponse = handler(abortedReq)
+		ac.abort(customReason)
+		await abortedResponse
+		expect(onError).not.toHaveBeenCalled()
+
+		// 2. Server TimeoutHandlerPlugin aborts with TimeoutError: still reported to onError.
+		const timedOutReq = new Request('http://test.local/rpc/slow', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({})
+		})
+		const timedOutRes = await handler(timedOutReq)
+		expect(timedOutRes.status).toBe(500)
+		expect(onError).toHaveBeenCalledTimes(1)
+		expect((onError.mock.calls[0]?.[0] as Error)?.name).toBe('TimeoutError')
 	})
 })

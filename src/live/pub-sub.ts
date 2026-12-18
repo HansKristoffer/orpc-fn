@@ -1235,7 +1235,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						tracing.end(span)
 						return closedSubscription()
 					}
-					tracing.end(span, error)
+					tracing.end(span, error, { signal })
 					throw error
 				}
 			}
@@ -1334,7 +1334,8 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				span?.setAttribute('pubsub.duration_ms', durationMs)
 				span?.setAttribute('pubsub.message_count', messageCount)
 				span?.setAttribute('pubsub.dropped_count', droppedCount)
-				tracing.end(span, ...error)
+				if (error.length > 0) tracing.end(span, error[0], { signal })
+				else tracing.end(span)
 				subscriberLogger.debug('pubsub.unsubscribed', {
 					channel: channelName,
 					messageCount,
@@ -1482,7 +1483,11 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			const { signal, server = false } = params
 			const stopInitializing = () =>
 				initializing.abort(
-					signal?.reason ?? new Error('Subscription initialization stopped')
+					signal?.reason ??
+						new DOMException(
+							'Subscription initialization stopped',
+							'AbortError'
+						)
 				)
 			signal?.addEventListener('abort', stopInitializing, { once: true })
 			const openingEntry: OpeningSubscriber = {

@@ -28,7 +28,9 @@ import {
 	type FnDefinition,
 	type FnLogger,
 	type FnMetaOf,
+	type FnOutcome,
 	type FnRouteOptions,
+	isAbortError,
 	readFnMeta,
 	isExpectedClientError
 } from 'orpc-fn'
@@ -136,8 +138,13 @@ const { fn, fnLive, createPubSub, readMeta, disconnectPubSubSubscribers } =
 			}) => {}
 		},
 		spanAttributes: ({ context }) => ({ 'user.id': context.user?.id }),
-		onCompleted: ({ durationMs }) => ({ slow: durationMs > 1000 }),
-		isExpectedError: (error) => isExpectedClientError(error),
+		onCompleted: ({ durationMs, outcome }) => {
+			const _outcome: FnOutcome = outcome
+			void _outcome
+			return { slow: durationMs > 1000 }
+		},
+		isExpectedError: (error) =>
+			isExpectedClientError(error) || isAbortError(error),
 		pubsub: { transport: memoryTransport() }
 	})
 

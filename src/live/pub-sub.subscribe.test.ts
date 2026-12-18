@@ -6,10 +6,11 @@ import {
 	expectTypeOf,
 	test
 } from 'bun:test'
+import * as otel from '@opentelemetry/api'
 import { call, os } from '@orpc/server'
 import { z } from 'zod'
 import { quiet } from '../../tests/fixture.js'
-import { createFn } from '../index.js'
+import { createFn, type FnOutcome, isAbortError } from '../index.js'
 import type { LogAttributes } from '../logger.js'
 import type {
 	BacklogOptions,
@@ -678,5 +679,98 @@ describe('disconnectPubSubSubscribers', () => {
 		expect(app.drainPubSubSubscribers()).toBe(2)
 		await s1.return(undefined)
 		await serverStream.return(undefined)
+	})
+
+	test('shutdown during in-flight authFn classifies as aborted in fn.completed and OTEL spans', async () => {
+		const lines: Array<[string, Record<string, unknown> | undefined]> = []
+		const outcomes: FnOutcome[] = []
+		const spans: Array<{
+			name: string
+			status: { code: number; message?: string } | undefined
+			exceptions: number
+			attributes: Record<string, unknown>
+		}> = []
+		const makeSpan = (name: string) => {
+			const span = {
+				name,
+				status: undefined as { code: number; message?: string } | undefined,
+				exceptions: 0,
+				attributes: {} as Record<string, unknown>
+			}
+			spans.push(span)
+			return {
+				setAttribute: (key: string, value: unknown) => {
+					span.attributes[key] = value
+				},
+				setStatus: (status: { code: number; message?: string }) => {
+					span.status = status
+				},
+				recordException: () => {
+					span.exceptions++
+				},
+				end: () => {}
+			}
+		}
+		const fakeOtel = {
+			...otel,
+			trace: {
+				getTracer: () => ({
+					startActiveSpan: (
+						name: string,
+						_options: unknown,
+						run: (span: ReturnType<typeof makeSpan>) => unknown
+					) => run(makeSpan(name)),
+					startSpan: (name: string) => makeSpan(name)
+				})
+			}
+		} as unknown as typeof otel
+
+		const app = createFn({
+			procedures: { public: os },
+			default: 'public',
+			otel: fakeOtel,
+			logger: () => ({
+				debug() {},
+				info: (_msg, attrs) => lines.push(['info', attrs]),
+				warn: (_msg, attrs) => lines.push(['warn', attrs]),
+				error: (_msg, attrs) => lines.push(['error', attrs])
+			}),
+			onCompleted: ({ outcome }) => {
+				outcomes.push(outcome)
+			},
+			pubsub: { transport }
+		})
+
+		let resolveAuth!: (allowed: boolean) => void
+		const slowBus = app.createPubSub({
+			name: 'shutdown.slowAuth',
+			channel: 'room:shutdown',
+			inputSchema: z.object({}),
+			eventSchema: z.object({ ok: z.boolean() }),
+			authFn: () =>
+				new Promise<boolean>((resolve) => {
+					resolveAuth = resolve
+				})
+		})
+
+		const iterator = await call(slowBus.subscribe, {}, { context: {} })
+		const pending = iterator.next().catch((error) => error)
+		await settle()
+
+		const shutdownTask = app.shutdown()
+		const error = await pending
+		resolveAuth(true)
+		await shutdownTask
+
+		expect(isAbortError(error)).toBe(true)
+		expect(outcomes).toEqual(['aborted'])
+		expect(lines).toEqual([
+			['info', expect.objectContaining({ status: 'aborted' })]
+		])
+		for (const span of spans) {
+			expect(span.status).toBeUndefined()
+			expect(span.exceptions).toBe(0)
+			expect(span.attributes['fn.aborted']).toBe(true)
+		}
 	})
 })

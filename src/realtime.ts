@@ -40,7 +40,7 @@ export function nextReconnectDelayMs(
 }
 
 type SubscriptionRunnerOptions<TEvent> = {
-	open: (signal: AbortSignal) => Promise<AsyncIterable<TEvent>>
+	open: (signal: AbortSignal) => PromiseLike<AsyncIterable<TEvent>>
 	onEvent: (event: TEvent, connectionId: number) => void
 	onStatus: (status: LiveConnectionStatus) => void
 	onConnect?: ((connectionId: number) => void) | undefined
