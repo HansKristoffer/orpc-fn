@@ -189,7 +189,8 @@ export function createTracing(
 	classifyError: (
 		error: unknown,
 		signal?: AbortSignal
-	) => Exclude<FnOutcome, 'success'>
+	) => Exclude<FnOutcome, 'success'>,
+	includeErrorMessages = true
 ): Tracing {
 	if (!otel) return NOOP_TRACING
 	let tracer: TracerLike<SpanLike> | undefined
@@ -217,9 +218,10 @@ export function createTracing(
 			} else if (outcome === 'defect') {
 				safeSpan.setStatus({
 					code: otel.SpanStatusCode.ERROR,
-					message: errorMessageOf(error)
+					...(includeErrorMessages ? { message: errorMessageOf(error) } : {})
 				})
-				if (error instanceof Error) safeSpan.recordException(error)
+				if (includeErrorMessages && error instanceof Error)
+					safeSpan.recordException(error)
 			}
 		}
 		safeSpan.end()

@@ -20,12 +20,14 @@ const adapters = [
 		name: 'redis-bun',
 		send: (command: string, args: string[]) =>
 			bunClient!.send(command, args) as Promise<unknown>,
-		create: () => bunRedisTransport(bunClient!)
+		create: (clusterHashTag?: string) =>
+			bunRedisTransport(bunClient!, { clusterHashTag })
 	},
 	{
 		name: 'ioredis',
 		send: (command: string, args: string[]) => ioClient!.call(command, ...args),
-		create: () => ioredisTransport(ioClient!)
+		create: (clusterHashTag?: string) =>
+			ioredisTransport(ioClient!, { clusterHashTag })
 	}
 ]
 
@@ -155,5 +157,35 @@ describe.skipIf(!url).each(adapters)('$name transport', (adapter) => {
 		expect(drainPubSubSubscribers()).toBe(1)
 		await stream.return(undefined)
 		transport.close()
+	})
+})
+
+describe.skipIf(!url).each(adapters)('$name cluster layout', (adapter) => {
+	test('same-slot publication, replay, and unsubscribe use the same physical names', async () => {
+		const tag = `test-${process.pid}-${adapter.name}`
+		const transport = adapter.create(tag)
+		const a = 'test:board:a',
+			b = 'test:board:b'
+		const received = Promise.withResolvers<string>()
+		try {
+			const off = await transport.subscribe(a, received.resolve)
+			await transport.publish(
+				[
+					{ channel: a, payload: 'one' },
+					{ channel: b, payload: 'two' }
+				],
+				{ size: 2, ttlSeconds: 30 }
+			)
+			expect(await received.promise).toBe('one')
+			expect(await transport.readBacklog(a)).toEqual(['one'])
+			expect(await transport.readBacklog(b)).toEqual(['two'])
+			expect(
+				await adapter.send('LRANGE', [`{${tag}}:${b}:backlog`, '0', '-1'])
+			).toEqual(['two'])
+			await off()
+			expect(transport.stats().listeners).toBe(0)
+		} finally {
+			await transport.close()
+		}
 	})
 })

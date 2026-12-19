@@ -244,7 +244,8 @@ export interface FnLive<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				z.output<TInput>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: FnRouteAudit<TDef, z.output<TInput>, NoInfer<TKey>>
 			handler: (
@@ -290,7 +291,8 @@ export interface FnLive<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				z.output<TInput>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: FnRouteAudit<TDef, z.output<TInput>, NoInfer<TKey>>
 			handler: (

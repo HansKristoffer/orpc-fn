@@ -76,6 +76,7 @@ createFn({
   extras,          // ({ context, span, signal, name, procedure }) => values (or a promise) merged into handler params
   extrasByProcedure, // e.g. { protected: ({ context }) => ({ t: translator(context.user) }) }
   guards,          // { key: (value, params) => void | boolean | Promise<void | boolean> } — each key is a typed fn() option
+  requiredGuardValues, // names of guards whose resolvers must produce a value
   meta,            // defineMeta<AppMeta>() — allowed values of each route's meta object
   tags,            // ['internal', 'external'] — allowed route tags
   otel,            // `import * as otel from '@opentelemetry/api'`; omit for no tracing
@@ -83,7 +84,7 @@ createFn({
   spanAttributes,  // ({ context, name, procedure, meta }) => extra span attributes
   onCompleted,     // (event) => extra attributes for the fn.completed log
   isExpectedError, // default: ORPCError oRPC answers with a 4xx; cancellations (isAbortError) settle as 'aborted' ahead of this
-  errorMessages,   // 'all' (default) | 'unexpected': leave expected errors' and aborts' text out of fn.completed
+  errorMessages,   // 'all' (default) | 'unexpected' | 'none'
   routePolicy,     // ({ name, procedure, guards, dynamicGuards, meta, audit, stream, tags }) => void; throw to reject a route
   audit,           // { sink, onError, resolveActor, resolveRequest?, onFailure?, auditDenials?, nested?, redact?, beforeEmit? }
   pubsub           // { transport (or () => transport, created on first use), namespace?, ownsTransport?, safePublish?, maxStreamAgeMs?, maxQueueSize?, maxIngressSize?, maxReplaySize?, initializationTimeoutMs?, onDrop?, onMetric? } for fnLive / createPubSub
@@ -101,6 +102,7 @@ Procedure builders must not set an input or output schema (`os.input(...)`); put
 ```ts
 createFn({
   guards: { permission },
+  requiredGuardValues: ['permission'],
   routePolicy: ({ name, procedure, guards, dynamicGuards }) => {
     if (procedure === 'protected' && !('permission' in guards) && !dynamicGuards.includes('permission'))
       throw new Error(`${name}: declare permission (or permission: 'authenticated')`)
@@ -108,13 +110,17 @@ createFn({
 })
 ```
 
-It sees every route kind: `fn`, both `fnLive` routes and pub/sub subscriptions. Return `false` or throw an `ORPCError` to refuse; `true` and `undefined` allow. Static guards run sequentially in route declaration order, followed by resolved guards in resolver order. Unsupported return values fail types and runtime. For input-dependent checks use `guardResolvers: { permission: ({ input, context }) => requirement }`; these see parsed input. A guard cannot set both a static value and a resolver.
+`routePolicy` runs when each route is defined, including both `fnLive` routes and pub/sub subscriptions. Throw to reject a declaration. At call time a guard can return `false` or throw an `ORPCError` to refuse. Returning `true` or completing without a return value allows the call. Static guards run sequentially in route declaration order, followed by resolved guards in resolver order. Unsupported return values fail types and runtime. For input-dependent checks use `guardResolvers: { permission: ({ input, context }) => requirement }`; these see parsed input. A guard cannot set both a static value and a resolver.
+
+By default a **resolver** returning `undefined` skips its guard. With `requiredGuardValues: ['permission']` that result is a type error and denies the call with `FORBIDDEN` at runtime, including on live updates. Explicitly undefined static values or resolvers for those keys fail at definition. Use `routePolicy` as above to require the declaration on particular routes. The [site board example](examples/adoption/site-board.ts) checks the action and site against the same assignment.
 
 **`call(procedure, input)`** calls another procedure with the caller's context and abort signal, inside a `call: <name>` child span. Input and output are typed from the callee. Calling a procedure whose context the caller's context does not satisfy is a type error. Outside a handler (seeders, scripts, tests), use `createCall(context, signal?)` from `createFn`. A test calls a real route with `createTestCall(context, { extras: { db: fakeDb } })`: middleware, guards and schemas run as in production, and the given extras replace the configured ones for that call and the calls it makes. Mocking `fn` to return its options skips all of that.
 
 **Meta** is stored in oRPC's own procedure meta. It survives `os.router()`, `.meta(openapi({ prefix }))` on a router and lazy routers. The OpenAPI route options (`path`, `method`, `summary`, `tags`, …) and `name` as `operationId` are oRPC's OpenAPI meta, the same `getOpenAPIMeta(route)` from `@orpc/openapi` reads, and tags a builder sets with `.meta(openapi({ tags }))` come first. Declare the contract with `defineMeta<AppMeta>()` (no runtime defaults), then use `fn({ meta: { readOnly: true }, ... })`. Both `readMeta(procedure)` and `readFnMeta(procedure)` infer metadata from the passed procedure, including procedures from another factory; for an erased `AnyProcedure` (such as inside `filter` or `include` callbacks), the factory's `readMeta` falls back to the factory's own `meta` and `procedure` keys.
 
-**Errors and cancellation.** `onCompleted` receives `outcome: 'success' | 'expected' | 'aborted' | 'defect'` alongside `success`. `fn.completed` carries `status: 'success' | 'aborted' | 'failed'` plus `error_type`, `error_code` (an `ORPCError`'s code) and `error_message` on non-success calls. Cancellations (`isAbortError(error, signal?)` — `AbortError` or the aborted `signal.reason`, excluding `ORPCError` and `TimeoutError` so explicit RPC errors and timeouts keep their own classification) run ahead of `isExpectedError`: they log at `info` with `status: 'aborted'`, leave the span unset with `fn.aborted = true` and no exception event, and never fire `mountOrpc`'s `onError`. An error `isExpectedError` accepts logs at `warn` (`status: 'failed'`), and its span keeps an unset status with no exception event, as OpenTelemetry asks of server spans; `fn.error_code` names it. Caller-facing messages may name what was requested, so `errorMessages: 'unexpected'` leaves them out of `fn.completed` for both expected errors and aborts. `mountOrpc` and the tool adapters treat errors this factory classified as expected or aborted the same way without being told again. To turn the app's own error classes into `ORPCError`s, put one middleware on the base builder rather than a mapper in every route. oRPC 2 errors carry no status: by default an `ORPCError` is expected when oRPC answers its code with a 4xx (its common map, and 400 for codes it does not know). Map your own codes with the HTTP adapters' `errorStatusMap`, and pass `isExpectedError` here when a code of yours is a defect. `errorStatusOf(error, errorStatusMap?)` returns the status a handler answers an error with (500 for anything but an `ORPCError`).
+**Errors and cancellation.** `onCompleted` receives `outcome: 'success' | 'expected' | 'aborted' | 'defect'` alongside `success`. `fn.completed` carries `status: 'success' | 'aborted' | 'failed'` plus `error_type`, `error_code` (an `ORPCError`'s code) and, by default, `error_message` on non-success calls. Cancellations (`isAbortError(error, signal?)` — `AbortError` or the aborted `signal.reason`, excluding `ORPCError` and `TimeoutError` so explicit RPC errors and timeouts keep their own classification) run ahead of `isExpectedError`: they log at `info` with `status: 'aborted'`, leave the span unset with `fn.aborted = true` and no exception event, and never fire `mountOrpc`'s `onError`. An error `isExpectedError` accepts logs at `warn` (`status: 'failed'`), and its span keeps an unset status with no exception event, as OpenTelemetry asks of server spans; `fn.error_code` names it. Caller-facing messages may name what was requested, so `errorMessages: 'unexpected'` leaves them out of `fn.completed` for both expected errors and aborts. `mountOrpc` and the tool adapters treat errors this factory classified as expected or aborted the same way without being told again. To turn the app's own error classes into `ORPCError`s, put one middleware on the base builder rather than a mapper in every route. oRPC 2 errors carry no status: by default an `ORPCError` is expected when oRPC answers its code with a 4xx (its common map, and 400 for codes it does not know). Map your own codes with the HTTP adapters' `errorStatusMap`, and pass `isExpectedError` here when a code of yours is a defect. `errorStatusOf(error, errorStatusMap?)` returns the status a handler answers an error with (500 for anything but an `ORPCError`).
+
+Use `errorMessages: 'none'` to omit error text from built-in completion, hook failure and pub/sub logs and suppress span status messages and exception events. Codes, types and failure status remain. Callers and application hooks still get the original errors. Apply your own policy to custom log fields, attributes, channel names, audit data and third-party instrumentation.
 
 Completion hooks discriminate by `procedure` and `handlerStarted`. Before handler context exists (auth/input failure), they receive the initial context. Logging, tracing, metrics and completion-hook failures preserve procedure results. Custom log fields cannot overwrite canonical completion fields. Stream completion runs once when the stream ends.
 
@@ -176,7 +182,7 @@ The `subscribe` route runs builder middleware and the same fn guards/extras/meta
 
 **`createPubSub`** returns a typed `subscribe` route plus `publish`, `publishMany` (one atomic round-trip across channels) and typed `getSubscriptionChannelName({ input, context })` / `getPublishChannelName(event)` methods. `authFn` is required: return false to refuse with FORBIDDEN, or pass `true` to say that anyone who passes the procedure builder may subscribe. It receives `{ input, context }` (`ctx` is a deprecated alias). The server reads a bus without its route: `for await (const event of await bus.listen(input, { signal }))` resolves once subscribed and skips guards and `authFn`, and `await bus.readBacklog(event)` returns the parsed backlog of the channel an event goes to. Publishers pass the event schema's input type; subscribers, filters and channel resolvers get its output type. The raw event travels in oRPC's JSON format, so `Date`, `Map`, `Set` and `BigInt` survive, and each receiver parses it once. Options include `filterFn`, `authFn`, `mirrorChannel`, `overflowMarker`, `procedure`, configured guards and `meta`. Channels may be static or use `channel: { subscribe: ({ input, context }) => key, publish: (parsedEvent) => key }`. Carry publishing tenant keys in the event. A factory `namespace` prefixes channels, mirrors and backlog keys. Each pub/sub definition subscribes to each channel once and parses each payload once for all local subscribers. Each subscriber then runs its filter in arrival order as it reads; its bounded queue holds events before filtering, so `onDrop` counts unfiltered events. Abort and drain release a subscription at once, even one that is not being read. A lost subscription is retried with exponential backoff and jitter. `safePublish` logs a failed publish (`pubsub.publish_failed`) instead of throwing, as on `fnLive`. **`createPublisher`** is the publish-only half; it also has `listen` and `readBacklog`.
 
-**`defineScopedChangeBus`** binds `createPubSub` to one scope rule, for buses that tell everyone in a scope (usually an organization) "this changed". Each bus names a channel `prefix`; events go to `${prefix}:${scope}`. Publishing is safe by default, since buses publish after committed writes. The scope is the access decision, so `authFn` defaults to `true`. `inputSchema` defaults to `z.object({})`. `bus.channel` lets an `fnLive` share the bus's events, and `bus.channelFor({ organizationId })` returns a scope's full channel name, namespace included, e.g. for `backlogKey(...)`.
+**`defineScopedChangeBus`** binds `createPubSub` to one scope rule, for buses that tell everyone in a scope (usually an organization) "this changed". Each bus names a channel `prefix`; events go to `${prefix}:${scope}`. Publishing is safe by default, since buses publish after committed writes. The scope is the access decision, so `authFn` defaults to `true`. `inputSchema` defaults to `z.object({})`. `bus.channel` lets an `fnLive` share the bus's events, and `bus.channelFor({ organizationId })` returns the logical channel name, namespace included. Use `transport.readBacklog(bus.channelFor({ organizationId }))` to include any cluster hash tag automatically.
 
 ```ts
 import { defineScopedChangeBus, invalidationStream } from 'orpc-fn/live'
@@ -232,7 +238,9 @@ const transport = bunRedisTransport(redis)
 createFn({ /* … */, pubsub: { transport, ownsTransport: true } })
 meter.createObservableGauge('pubsub_subscribed_channels').addCallback((g) => g.observe(transport.stats().channels))
 meter.createObservableGauge('pubsub_redis_subscriber_connected').addCallback((g) => g.observe(transport.stats().subscriberConnected ? 1 : 0))
-``` The Redis Lua batching adapter supports standalone Redis; Redis Cluster requires compatible key slots and is not promised by this adapter.
+```
+
+**Redis and Valkey Cluster.** Pass `clusterHashTag` to either Redis transport with a client or proxy that routes commands to the correct shard. For example, `ioredisTransport(cluster, { clusterHashTag: channel => groupOf(channel) })` can group channels by tenant. A fixed string puts the entire transport in one slot. Both sides must use the same deterministic, nonempty tag without braces. The transport prefixes the logical channel with `{tag}:` for publication, subscription and backlog storage. Enabling this changes physical names, so coordinate the switch and reload snapshots. A batch including any mirror channels must share one tag. Mixed tags reject before any write. Keep `safePublish` off when the caller must observe a failed write. The option handles key layout only. A single-node connection cannot follow cluster redirects on its own.
 
 `streamLiveSnapshots`, `fnLivePatch` and `createBoundedEventQueue` are exported for custom streams.
 
@@ -316,7 +324,16 @@ const tool = createMastraTool(getOrder, { requireApproval: true })
 
 Options: `id`, `description` (default: the route's description, else its summary), `requireApproval`, `allowMissingInputSchema`, `onExecuteFinish`, `contextKey` (default `'orpcContext'`), or `context: (requestContext) => …` to read the oRPC context yourself. A failed call throws an `Error` whose message the model reads: `CODE: message`, plus one `path: message` line per validation issue, for an expected error; a fixed sentence for anything else, which goes to `onError(error, { tool })`. `isExpectedError` and `formatError(error, { tool, expected })` change the rule and the text. The same options exist on `registerMcpTools`. Mastra writes plain request-context values into run snapshots and spans, so a context holding a session belongs in a slot that serializes to nothing (better-mastra's `defineRequestContextHolder`), read through `context`. Execution goes through oRPC `call`, so middleware and guards apply.
 
-The tool takes the procedure's raw input and returns its parsed output, and `InferToolInput`/`InferToolOutput`/`InferUITools` see exactly those types. Mastra validates the input (coercing date strings) but passes the raw value on, and the procedure parses that raw value: transforms/refinements must be pure: SDK validation and procedure execution may run them more than once, always on raw input. Agent tools accept objects and unions of object shapes. Other inputs and streams are rejected. Finish-hook failures preserve execution outcomes.
+To share a UI procedure with a model, select the allowed fields and validate the smaller result. The projector receives the parsed output and may be async. The tool advertises the projection schema and returns its parsed value. Projection or validation failures follow the unexpected-error path and never fall back to the original result.
+
+```ts
+const summary = createMastraTool(getOrder, {
+  outputSchema: z.object({ reference: z.string(), count: z.number() }),
+  projectOutput: order => ({ reference: order.id, count: order.items.length })
+})
+```
+
+By default the tool takes the procedure's raw input and returns its parsed output, and `InferToolInput`/`InferToolOutput`/`InferUITools` see exactly those types. Mastra validates the input (coercing date strings) but passes the raw value on, and the procedure parses that raw value: transforms/refinements must be pure: SDK validation and procedure execution may run them more than once, always on raw input. Agent tools accept objects and unions of object shapes. Other inputs and streams are rejected. Finish-hook failures preserve execution outcomes.
 
 oRPC 2's Zod converter writes string checks into tool schemas that oRPC 1's left out (`minLength`, `maxLength`, and `format` together with Zod's full regex as `pattern`); in one app this made the tool prompt about 25% longer. Limits stay, but a `pattern` that repeats a standard `format` (`uuid`, `email`, `date-time`, `date`, `time`, `uri`, `ipv4`, …) is left out of the schema the model reads, here and in `orpc-fn/mcp`. Validation still applies every check. `keepFormatPatterns: true` (here, and on `listTools`, `prepareMcpTools` and `registerMcpTools`) keeps them.
 
@@ -349,6 +366,22 @@ const mcp = new McpServer({ name: 'api', version: '1.0.0' }, { capabilities: { t
 registerMcpTools(mcp, router, {
   filter: hasTag('external'),
   context: ({ signal, authInfo }) => authenticateToolRequest(signal, authInfo)
+})
+```
+
+Both MCP SDKs accept `outputs` on `listTools`, `prepareMcpTools` and `registerMcpTools`. Once supplied, every selected tool needs exactly one projection bound to the procedure in the final router. Registration fails if one is missing. The projected schema drives the listing and the validated result feeds text, structured content and any custom `formatResult`.
+
+```ts
+import { projectMcpOutput } from 'orpc-fn/mcp'
+
+const outputs = [projectMcpOutput(router.orders.get, {
+  outputSchema: z.object({ count: z.number() }),
+  projectOutput: order => ({ count: order.items.length })
+})]
+registerMcpTools(server, router, {
+  filter: procedure => procedure === router.orders.get,
+  context: ({ signal }) => authenticateToolRequest(signal),
+  outputs
 })
 ```
 
@@ -655,6 +688,8 @@ On native, calls go through `expo/fetch`, the only fetch that streams there. In 
 
 ## `orpc-fn/vue`
 
+Pass a reactive `scopeKey` to `useOrpcSubscription`, `useLiveQuery`, `useSubscriptionInvalidates` and `useInvalidationStream` when the signed-in user, site or permissions can change independently of the input. For example, pass `{ scopeKey: () => session.value.accessRevision }`. A scope change clears the event history, cancels pending invalidations and replaces the stream even when `autoReconnectOnInputChange` is false. See the [shared cache behavior](#live-query-scope).
+
 Peers: `vue`, `@tanstack/vue-query`.
 
 ```ts
@@ -734,6 +769,17 @@ useQueryCacheOwner(owner)
 const persister = createAsyncStoragePersister({ storage: AsyncStorage, ...queryCacheSerializer })
 <PersistQueryClientProvider client={queryClient} persistOptions={{ persister, buster: owner ?? '' }} />
 ```
+
+### Live query scope
+
+React and Vue accept an optional local `scopeKey` on subscriptions, live queries and invalidation streams. Use an opaque string unique to the current access context. Rotate it when the session, tenant, site, region or permissions change. This value stays on the client. The server still needs to check access.
+
+```ts
+const board = useLiveQuery({}, () => orpc.board.get.queryOptions({ input: {} }),
+  client.board.watch, { scopeKey: session.accessRevision })
+```
+
+Changing scope closes the old stream and cancels pending reconnects. `useLiveQuery` appends `{ orpcFnScope: scopeKey }` to the query key, so prefix invalidation still works. HTTP seeds and stream updates share that entry. A broad refetch skips inactive scoped entries so a new session cannot refill an old site's cache. Previous data is carried only within a scope. With `keepPreviousData: false`, unscoped queries retain their own placeholders. Scoped queries reject `queryHash` and per-query `queryKeyHashFn` so HTTP seeds and stream writes use the same hashing rules. If you customize hashing on the query client, include the full key. Ordinary queries and persisted caches still need their own isolation. In React, `useQueryCacheOwner` clears cached data on an owner change but cannot close a stream by itself.
 
 ## Docs
 

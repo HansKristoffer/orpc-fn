@@ -365,7 +365,10 @@ export type AuditInvocationHandle = {
 }
 
 /** @internal */
-export function createAuditRuntime(config: RuntimeAuditConfig) {
+export function createAuditRuntime(
+	config: RuntimeAuditConfig,
+	includeErrorMessages = true
+) {
 	validateAuditConfig(config)
 
 	const defaultFailureMode = config.onFailure ?? 'open'
@@ -406,7 +409,7 @@ export function createAuditRuntime(config: RuntimeAuditConfig) {
 			config.onError(error, { events, route, phase })
 		} catch (hookError) {
 			logger.error('audit.onError failed', {
-				error: errorMessageOf(hookError)
+				...(includeErrorMessages ? { error: errorMessageOf(hookError) } : {})
 			})
 		}
 	}

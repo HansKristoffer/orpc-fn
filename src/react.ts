@@ -8,7 +8,14 @@ import {
 	useQuery,
 	useQueryClient
 } from '@tanstack/react-query'
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import {
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore
+} from 'react'
 import {
 	createInvalidationCoordinator,
 	createLiveEventWriter,
@@ -20,7 +27,8 @@ import {
 	liveQueryOptions,
 	rawQueryOptions,
 	type SubscriptionRunner,
-	serializeInputKey
+	serializeInputKey,
+	validateScopeKey
 } from './realtime.js'
 import { streamCall } from './stream-call.js'
 
@@ -38,6 +46,8 @@ export type SubscribeFn<TInput, TEvent> = (
 ) => PromiseLike<AsyncIterable<TEvent>>
 
 export type UseOrpcSubscriptionOptions<TInput, TEvent> = {
+	/** Local subscription identity. Changing it closes the previous stream without sending it to the server. */
+	scopeKey?: string | undefined
 	/** Run the stream (default: true). */
 	enabled?: boolean | undefined
 	onEvent?: (
@@ -64,6 +74,15 @@ function useSerializedInputKey(input: unknown): string {
 	return cached.current.key
 }
 
+// A suspended render may never commit. The open stream still belongs to the visible scope.
+function useCommittedRef<T>(value: T) {
+	const ref = useRef(value)
+	useLayoutEffect(() => {
+		ref.current = value
+	})
+	return ref
+}
+
 const subscribeFocus = (listener: () => void) =>
 	focusManager.subscribe(listener)
 const getFocus = () => focusManager.isFocused()
@@ -84,35 +103,40 @@ export function useOrpcSubscription<TInput, TEvent>(
 	options: UseOrpcSubscriptionOptions<TInput, TEvent> = {}
 ): { status: LiveConnectionStatus } {
 	const { enabled = true, pauseWhenUnfocused = true } = options
+	const scopeKey = validateScopeKey(options.scopeKey)
 	const focused = useIsFocused()
 	const shouldRun = enabled && (!pauseWhenUnfocused || focused)
 	const [status, setStatus] = useState<LiveConnectionStatus>('idle')
 
-	const latest = useRef({ input, subscribe, options, shouldRun })
-	latest.current = { input, subscribe, options, shouldRun }
+	const latest = useCommittedRef({ input, subscribe, options, shouldRun })
 
 	const runnerRef = useRef<SubscriptionRunner | null>(null)
 	if (!runnerRef.current) {
 		let openedInput = input
+		let openedScope = scopeKey
+		const isCurrent = () => openedScope === latest.current.options.scopeKey
 		runnerRef.current = createSubscriptionRunner<TEvent>({
 			open: (signal) => {
 				openedInput = latest.current.input
+				openedScope = latest.current.options.scopeKey
 				return latest.current.subscribe(openedInput, {
 					signal,
 					context: streamCall
 				})
 			},
 			canConnect: () => latest.current.shouldRun,
-			shouldReconnect: () => latest.current.shouldRun,
+			shouldReconnect: () => isCurrent() && latest.current.shouldRun,
 			onStatus: setStatus,
 			onEvent: (event, connectionId) =>
+				isCurrent() &&
 				latest.current.options.onEvent?.(event, {
 					connectionId,
 					input: openedInput
 				}),
-			onConnect: (id) => latest.current.options.onConnect?.(id),
-			onError: (error) => latest.current.options.onError?.(error),
-			onClose: (info) => latest.current.options.onClose?.(info)
+			onConnect: (id) => isCurrent() && latest.current.options.onConnect?.(id),
+			onError: (error) =>
+				isCurrent() && latest.current.options.onError?.(error),
+			onClose: (info) => isCurrent() && latest.current.options.onClose?.(info)
 		})
 	}
 	const runner = runnerRef.current
@@ -123,7 +147,7 @@ export function useOrpcSubscription<TInput, TEvent>(
 		if (!shouldRun) return
 		void runner.start()
 		return () => void runner.disconnect()
-	}, [runner, shouldRun, serializedInput])
+	}, [runner, shouldRun, serializedInput, scopeKey])
 
 	return { status }
 }
@@ -135,6 +159,8 @@ type LiveQueryOptions<
 	TData,
 	TSubscriptionInput
 > = LiveQueryCacheOptions<TInput, TRouteData, TStreamEvent, TData> & {
+	/** Local access scope for both the cache key and stream. */
+	scopeKey?: string | undefined
 	/** Run the query and its stream (default: true). */
 	enabled?: boolean | undefined
 	/** Input for the stream when it differs from the query's. */
@@ -209,26 +235,31 @@ export function useLiveQuery<
 	const queryClient = useQueryClient()
 	const focused = useIsFocused()
 
-	const raw = rawQueryOptions<TRouteData>(queryOptionsFn(input))
+	const raw = rawQueryOptions<TRouteData>(
+		queryOptionsFn(input),
+		options.scopeKey
+	)
 	const subInput = (
 		options.subscriptionInput === undefined ? input : options.subscriptionInput
 	) as TSubscriptionInput
 	// Scope by the subscription's own input key so changing `input` without
 	// changing `subscriptionInput` keeps routing events to the new queryKey.
 	const subKeyHash = useSerializedInputKey(subInput)
-	const latest = useRef({ raw, subKeyHash, options })
-	latest.current = { raw, subKeyHash, options }
-	const [writer] = useState(() =>
-		createLiveEventWriter<TStreamEvent, TData>(queryClient, hashKey, () => ({
-			queryKey: latest.current.raw.queryKey,
-			subscriptionKey: latest.current.subKeyHash,
-			applyEvent: latest.current.options.applyEvent,
-			onEvent: latest.current.options.onEvent
-		}))
+	const latest = useCommittedRef({ raw, subKeyHash, options })
+	const writer = useMemo(
+		() =>
+			createLiveEventWriter<TStreamEvent, TData>(queryClient, hashKey, () => ({
+				queryKey: latest.current.raw.queryKey,
+				subscriptionKey: latest.current.subKeyHash,
+				applyEvent: latest.current.options.applyEvent,
+				onEvent: latest.current.options.onEvent
+			})),
+		[queryClient, latest]
 	)
 
 	const { status } = useOrpcSubscription(subInput, writer.track(subscribe), {
 		enabled: options.enabled,
+		scopeKey: options.scopeKey,
 		pauseWhenUnfocused: options.pauseWhenUnfocused,
 		onError: options.onError,
 		onConnect: writer.connect,
@@ -244,6 +275,8 @@ export function useLiveQuery<
 			options,
 			enabled: runs ? (raw.enabled ?? true) : false,
 			queryClient,
+			isCurrentScope: () =>
+				latest.current.options.scopeKey === options.scopeKey,
 			placeholderData: keepPreviousData
 		}) as unknown as UseQueryOptions<TData, TError, TData, QueryKey>
 	)
@@ -273,23 +306,26 @@ export function useInvalidationStream<
 	options: InvalidationStreamOptions<TEvent> &
 		Pick<
 			UseOrpcSubscriptionOptions<TInput, TEvent>,
-			'enabled' | 'pauseWhenUnfocused'
+			'enabled' | 'pauseWhenUnfocused' | 'scopeKey'
 		>
 ): { status: LiveConnectionStatus } {
 	const queryClient = useQueryClient()
-	const latestOptions = useRef(options)
-	latestOptions.current = options
-	// `domains`, `refetchType` and `logger` are read on mount; `onEvent` stays current.
-	const [{ dispose, ...callbacks }] = useState(() =>
-		createInvalidationCoordinator<TEvent>(queryClient, {
-			...options,
-			onEvent: (event) => latestOptions.current.onEvent?.(event)
-		})
+	const latestOptions = useCommittedRef(options)
+	// Capture domains once per scope. Dispose any pending invalidations on a switch.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: scope changes replace the coordinator
+	const { dispose, ...callbacks } = useMemo(
+		() =>
+			createInvalidationCoordinator<TEvent>(queryClient, {
+				...options,
+				onEvent: (event) => latestOptions.current.onEvent?.(event)
+			}),
+		[queryClient, latestOptions, options.scopeKey]
 	)
-	useEffect(() => dispose, [dispose])
+	useLayoutEffect(() => dispose, [dispose])
 
 	return useOrpcSubscription<TInput, TEvent>(input, subscribe, {
 		enabled: options.enabled,
+		scopeKey: options.scopeKey,
 		pauseWhenUnfocused: options.pauseWhenUnfocused,
 		...callbacks
 	})

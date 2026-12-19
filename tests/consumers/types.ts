@@ -27,6 +27,7 @@ import {
 	type FnBrand,
 	type FnDefinition,
 	type FnLogger,
+	type CreateFnOptions,
 	type FnMetaOf,
 	type FnOutcome,
 	type FnRouteOptions,
@@ -44,7 +45,15 @@ import {
 	streamLiveSnapshots
 } from 'orpc-fn/live'
 import { createMastraTool } from 'orpc-fn/mastra'
-import { allOf, anyOf, hasTag, hasTags, listTools, not } from 'orpc-fn/mcp'
+import {
+	allOf,
+	anyOf,
+	hasTag,
+	hasTags,
+	listTools,
+	not,
+	projectMcpOutput
+} from 'orpc-fn/mcp'
 import {
 	prepareMcpTools,
 	registerMcpTools,
@@ -1788,3 +1797,87 @@ export const auditedScopedBus = defineAuditedChangeBus({
 	eventSchema: z.object({ scope: z.string() }),
 	audit: { action: 'audit.scoped.watch', metadata: { severity: 'low' } }
 })
+
+const strictFactory = createFn({
+	procedures: { staff: os },
+	default: 'staff',
+	guards: {
+		permission: (_value: string | undefined) => true,
+		resource: (_value: unknown) => true,
+		flag: (_value: string) => true
+	},
+	requiredGuardValues: ['permission', 'resource'],
+	errorMessages: 'none'
+})
+strictFactory.fn({
+	name: 'strict.ok',
+	guardResolvers: { permission: async () => 'read', flag: () => undefined },
+	handler: () => true
+})
+const skipped = { permission: () => undefined }
+const routeOptions = {
+	name: 'skip',
+	guardResolvers: skipped,
+	handler: () => true
+}
+// @ts-expect-error strict guard resolvers cannot implicitly skip a check
+strictFactory.fn(routeOptions)
+const typo = {
+	procedures: { staff: os },
+	guards: { permission: (_value: string) => true },
+	requiredGuardValues: ['typo'] as const
+}
+// @ts-expect-error unknown guard
+createFn(typo)
+const badLive = {
+	...routeOptions,
+	input: z.object({}),
+	live: { channel: 'strict', eventSchema: z.object({}) }
+}
+// @ts-expect-error strict live query resolver must return a decision
+strictFactory.fnLive(badLive)
+const projected = createMastraTool(inOut, {
+	outputSchema: z.object({ label: z.string() }),
+	projectOutput: (result) => ({ label: result.ok ? 'ok' : 'failed' })
+})
+export type ProjectedTool = Assert<
+	Equal<InferToolOutput<typeof projected>, { label: string }>
+>
+const invalidOutput = { outputSchema: z.string(), projectOutput: () => true }
+// @ts-expect-error projection must produce schema input
+createMastraTool(inOut, invalidOutput)
+// @ts-expect-error no projection without validation
+createMastraTool(inOut, { projectOutput: () => true })
+const output = projectMcpOutput(inOut, {
+	outputSchema: z.boolean(),
+	projectOutput: (result) => result.ok
+})
+prepareMcpTools({ inOut }, { filter: () => true, outputs: [output] })
+projectMcpOutput(inOut, {
+	outputSchema: z.string(),
+	// @ts-expect-error unknown procedure result field
+	projectOutput: (result) => result.missing
+})
+// @ts-expect-error a required guard must be registered
+createFn({ procedures: { staff: os }, requiredGuardValues: ['permission'] })
+
+// @ts-expect-error required values exclude explicit undefined even if the guard accepts it
+strictFactory.fn({ name: 'static', permission: undefined, handler: () => true })
+const missingResource = { resource: () => undefined }
+// @ts-expect-error an unknown parameter type must still require a resolver result
+strictFactory.fn({ ...routeOptions, guardResolvers: missingResource })
+
+declare const originalOptions: Omit<
+	CreateFnOptions<
+		{ public: typeof os },
+		'public',
+		Record<never, never>,
+		Record<never, never>,
+		Record<never, never>,
+		string,
+		undefined,
+		FnLogger
+	>,
+	'audit'
+>
+createFn(originalOptions)

@@ -14,6 +14,8 @@ It does not give us:
 
 **Decision:** keep our spans, built through `createFn({ otel })`. Errors split into three failure outcomes (`expected`, `aborted`, `defect`). An expected error leaves its span with an unset status and no exception event, as OpenTelemetry asks of server spans; `fn.error_code` names it. Its message is written for the caller and often names what they asked for, so it has no place in a trace, and a 404 is not a failed span. Cancellation (`isAbortError(error, signal?)` — `AbortError`, an aborted `signal.reason`, or a reason a route marked as aborted) is classified ahead of `isExpectedError` so custom rules never turn client disconnects into defects: it logs at `info` with `status: 'aborted'`, leaves its span unset with `fn.aborted = true` and no exception event, and skips `onError`. `TimeoutError` (including oRPC's `TimeoutHandlerPlugin` and `AbortSignal.timeout()`) and `ORPCError` are excluded from `isAbortError` so server timeouts and explicit RPC errors still follow their own rules. Spans use `startActiveSpan`, so oRPC's spans nest under them when an app enables both. `@opentelemetry/api` stays an optional peer: the root entry never imports it, the app passes the module in, and without it `span` is `undefined` and nothing else changes.
 
+Operational telemetry can include an exception even when audit fields are redacted. `errorMessages: 'none'` suppresses built-in error text and exception recording while preserving classification and the original error for application hooks.
+
 ## `@orpc/publisher` vs `/live`
 
 The publisher (`@orpc/experimental-publisher` before oRPC 2) is an abstract `Publisher` with memory, ioredis and Upstash adapters. It publishes per event name, resumes through Redis streams (`XADD` plus `lastEventId`), and buffers subscribers with drop-oldest.
@@ -95,9 +97,13 @@ oRPC 2 tags serialized types by name (`['date', 'at']`) where oRPC 1 used number
 
 `@orpc/tanstack-query` ships `liveOptions` (`experimental_liveOptions` before oRPC 2), a query whose data is the latest event of a stream. For a plain `fnLive` snapshot stream it is enough, and an app can use it directly. `useLiveQuery` stays because the apps also need what it lacks: patch streams folded by `applyEvent`, an HTTP seed that a persisted or server-rendered cache can satisfy, backoff reconnects after a stream ends, and closing streams in hidden tabs.
 
+A session-derived site can change while a stream input stays `{}`. Clearing a query cache alone leaves that old stream writing into the next site's entry. An optional local `scopeKey` changes the subscription identity and the live cache entry together. Keeping it separate from the input lets the server derive access from the session. Within a scope, one stream can still serve several filtered views.
+
 ## Guards return a decision
 
 A guard returned `unknown` and its result was ignored, so `permission: () => false` let the handler run, although the README used exactly that predicate style. **Decision:** a guard returns `void | boolean` (or a promise of one). `false` throws `FORBIDDEN`, `true` or `undefined` allows, and a thrown error keeps its code. Other return values fail in the types and at runtime. Typing the guard as `() => void` alone would not catch this, because TypeScript lets a value-returning function stand in for it.
+
+`routePolicy` can require that a resolver exists, but its result is known only at call time. Some consumers use `undefined` to skip optional checks. `requiredGuardValues` lets other guards reject that result while preserving assertion-style guards that return void.
 
 ## Streams are declared, not guessed from the path
 
@@ -189,6 +195,8 @@ Structured operational logs (`fn.completed`) are not an audit trail: compliance 
 
 ## Tool schemas
 
+A procedure may return fields a person can see but a model should never receive. Tool projections validate a separately declared result after the guarded call. The same schema describes the tool. A formatter alone cannot change that schema. MCP binds projections to the final procedure objects and requires coverage of the entire selected set when enabled, so adding a tool cannot silently expose the full response.
+
 The core accepts any Standard Schema, oRPC's own `eventIterator` included. Executable tools (MCP, Mastra) need JSON Schema, so they convert through oRPC's `DelegatingJsonSchemaConverter` (`ZodToJsonSchemaConverter` plus `StandardJsonSchemaConverter`) and check object schemas with `extractJsonObjectSchemaEntries` from `@orpc/json-schema`, supporting both Zod 4.5+ and any Standard JSON Schema v1 validator. A widened core does not promise that every validator works with every adapter. Validation and execution can both parse the raw tool input, so transforms and refinements must be pure.
 
 oRPC 2's Zod converter writes string checks oRPC 1's dropped: `minLength`/`maxLength`, and for a format both `format` and Zod's whole regex as `pattern` (about 150 characters for a uuid). Tool schemas are prompt text, and one app's tool prefix grew by about 25%. **Decision:** the schema a model reads leaves out a `pattern` beside a standard JSON Schema `format` that already names the shape (`uuid`, `email`, `date-time`, …), keeping limits and Zod's own formats (`cuid`, `e164`, …, which a model cannot read from the name); validation and coercion use the full conversion. `keepFormatPatterns: true` keeps them.
@@ -209,8 +217,8 @@ These limits are deliberate; changing one needs a consumer that requires it.
 - Middleware and context keep what they resolved when the stream opened; the route's guards rerun before each `fnLive` update (`rerunGuards`), and `reauthorize` defaults to re-running a function `authFn` (or runs a custom check); `maxStreamAgeMs` defaults to 30 minutes (configurable at factory or per-definition level, or disabled with `0`/`null`/`Infinity`) to bound how long idle streams last by ending them so client helpers reopen with a fresh context. Immediate revocation closes matching route streams via `disconnectPubSubSubscribers(predicate)`.
 - `safePublish` suppresses a broker error. It does not retry or make publication durable: reliable notification is an app-owned outbox.
 - `shutdown()` closes the transport only with `ownsTransport: true`, because apps share transports. A custom transport that cannot be cancelled may finish initializing after shutdown; its late subscription is released.
-- Redis Lua batching targets standalone Redis. Cluster needs its own adapter, a hash-slot contract and integration tests.
+- Redis and Valkey Cluster require keys in one Lua invocation to share a slot. Both drivers accept `clusterHashTag` to put each channel and backlog in one group. Reject mixed groups before sending because splitting a batch would lose atomicity. Shard routing and failover belong to the supplied client or proxy. The in-memory transport has no slots and retains the same logical channel contract.
 
 ## What waits for a consumer
 
-These stay in the app: caching policy, mutation retries, database transactions, rate limits, permissions, feature flags, jobs, and audit storage/retention/SIEM. These are reasonable additions but wait for a consumer that needs them: a typed `snapshot`/`patch`/`resync` stream envelope, general pub/sub outbox hooks (transactional audit handoff is covered by `audit.flush(txSink)`), audit stream close events, cryptographic audit hash-chaining, Redis Cluster support, and disposal of scoped extras.
+These stay in the app: caching policy, mutation retries, database transactions, rate limits, permissions, feature flags, jobs, and audit storage/retention/SIEM. These are reasonable additions but wait for a consumer that needs them: a typed `snapshot`/`patch`/`resync` stream envelope, general pub/sub outbox hooks (transactional audit handoff is covered by `audit.flush(txSink)`), audit stream close events, cryptographic audit hash-chaining, and disposal of scoped extras.

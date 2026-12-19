@@ -48,7 +48,8 @@ import {
 	type LiveQueryOptionsArg,
 	liveQueryOptions,
 	rawQueryOptions,
-	serializeInputKey
+	serializeInputKey,
+	validateScopeKey
 } from './realtime.js'
 import { streamCall } from './stream-call.js'
 
@@ -202,6 +203,8 @@ export type OrpcSubscribeFn<TInput, TEvent, TOrpc = RegisteredOrpcUtils> = (
 ) => PromiseLike<AsyncIterable<TEvent>>
 
 export interface UseSubscriptionOptions<TEvent, TOrpc = RegisteredOrpcUtils> {
+	/** Local access scope. Changing it always replaces the subscription. */
+	scopeKey?: MaybeRefOrGetter<string | undefined>
 	/** Start the stream on its own (default: true). With false, call `connect()`. */
 	immediate?: MaybeRefOrGetter<boolean> | undefined
 	onEvent?: (event: TEvent, meta?: { connectionId: number }) => void
@@ -304,32 +307,41 @@ export function useOrpcSubscription<
 		latestEvent.value = undefined
 	}
 
-	if (autoReconnectOnInputChange) {
-		let inputChangeId = 0
-		watch(
-			() => serializeInputKey(toValue(input), hashKey),
-			async () => {
-				const changeId = ++inputChangeId
-				const wasLive = runner.isLive()
-				if (runner.getStatus() !== 'idle') {
-					await runner.disconnect()
-					if (changeId !== inputChangeId) return
-					clearEvents()
-				}
-				// Reconnect in auto mode, or in manual mode when it was running.
-				if (shouldAutoConnect.value || (wasLive && isStreamAllowed.value)) {
-					await runner.start()
-				}
-			}
-		)
+	let inputChangeId = 0
+	let resume = false
+	const disconnect = () => {
+		inputChangeId++
+		resume = false
+		return runner.disconnect()
 	}
+	const replaceSubscription = async () => {
+		const changeId = ++inputChangeId
+		resume ||= runner.isLive()
+		clearEvents()
+		error.value = null
+		if (runner.getStatus() !== 'idle') {
+			await runner.disconnect()
+			if (changeId !== inputChangeId) return
+		}
+		const restart = shouldAutoConnect.value || (resume && isStreamAllowed.value)
+		resume = false
+		if (restart) await runner.start()
+	}
+	// Retire the old generation synchronously, even when automatic input watching is disabled.
+	watch(
+		() => validateScopeKey(toValue(options.scopeKey)),
+		replaceSubscription,
+		{ flush: 'sync' }
+	)
+	if (autoReconnectOnInputChange)
+		watch(() => serializeInputKey(toValue(input), hashKey), replaceSubscription)
 
 	// Hiding the page closes the stream in both modes; only auto mode re-opens it.
 	watch(
 		[isStreamAllowed, () => toValue(immediate)],
 		([allowed, auto]) => {
 			if (allowed && auto) void runner.start()
-			else void runner.disconnect()
+			else void disconnect()
 		},
 		{ immediate: true }
 	)
@@ -344,7 +356,7 @@ export function useOrpcSubscription<
 		error,
 		isConnected: computed(() => status.value === 'connected'),
 		connect: runner.connect,
-		disconnect: runner.disconnect,
+		disconnect,
 		clearEvents
 	}
 }
@@ -595,6 +607,8 @@ type LiveQueryOptions<
 > = LiveQueryCacheOptions<TInput, TRouteData, TStreamEvent, TData> & {
 	immediate?: MaybeRefOrGetter<boolean>
 	orpc?: MaybeRefOrGetter<TOrpc>
+	/** Local access scope for both the cache key and stream. */
+	scopeKey?: MaybeRefOrGetter<string | undefined>
 	/** Input for the stream when it differs from the query's. */
 	subscriptionInput?: MaybeRefOrGetter<TSubscriptionInput>
 	onEvent?: (event: TStreamEvent, meta?: { connectionId: number }) => void
@@ -674,8 +688,12 @@ export function useLiveQuery<
 	// Evaluate queryOptionsFn once per reactive change, shared by the writer and the query.
 	const resolvedQuery = computed(() => {
 		const inputValue = toValue(input)
-		const raw = rawQueryOptions<TRouteData>(queryOptionsFn(inputValue, getO()))
-		return { inputValue, raw }
+		const scopeKey = toValue(options.scopeKey)
+		const raw = rawQueryOptions<TRouteData>(
+			queryOptionsFn(inputValue, getO()),
+			scopeKey
+		)
+		return { inputValue, raw, scopeKey }
 	})
 	const subInput = computed(
 		() =>
@@ -703,6 +721,7 @@ export function useLiveQuery<
 		(o) => writer.track(subscribeFn(o)),
 		{
 			immediate: options.immediate,
+			scopeKey: options.scopeKey,
 			respectVisibility: options.respectVisibility,
 			onError: options.onError,
 			maxEvents: 1,
@@ -716,7 +735,7 @@ export function useLiveQuery<
 
 	const query = useVueQuery<TData, TError>(
 		computed(() => {
-			const { inputValue, raw } = resolvedQuery.value
+			const { inputValue, raw, scopeKey } = resolvedQuery.value
 			const gate =
 				(options.respectVisibility === false || visible.value) &&
 				(options.immediate === undefined || Boolean(toValue(options.immediate)))
@@ -725,6 +744,7 @@ export function useLiveQuery<
 				options,
 				enabled: gateQueryEnabled(gate, raw.enabled),
 				queryClient,
+				isCurrentScope: () => toValue(options.scopeKey) === scopeKey,
 				placeholderData: keepPreviousData
 			}) as unknown as UseQueryOptions<TData, TError>
 		})
@@ -747,7 +767,7 @@ export function useSubscriptionInvalidates<
 	keyFn: (orpc: TOrpc) => QueryKey,
 	options: Pick<
 		UseSubscriptionOptions<TEvent, TOrpc>,
-		'immediate' | 'maxEvents' | 'respectVisibility' | 'orpc'
+		'immediate' | 'maxEvents' | 'respectVisibility' | 'orpc' | 'scopeKey'
 	> & {
 		onEvent?: (event: TEvent) => void
 		/** Return false to skip invalidation for this event. */
@@ -790,16 +810,18 @@ export function useInvalidationStream<
 	options: InvalidationStreamOptions<TEvent> &
 		Pick<
 			UseSubscriptionOptions<TEvent, TOrpc>,
-			'immediate' | 'respectVisibility' | 'orpc'
+			'immediate' | 'respectVisibility' | 'orpc' | 'scopeKey'
 		>
 ): UseSubscriptionReturn<TEvent> {
 	const { dispose, ...callbacks } = createInvalidationCoordinator(
 		useQueryClient(),
 		options
 	)
+	watch(() => toValue(options.scopeKey), dispose, { flush: 'sync' })
 	if (getCurrentScope()) onScopeDispose(dispose)
 	return useOrpcSubscription<TInput, TEvent, TOrpc>(input, subscribe, {
 		immediate: options.immediate,
+		scopeKey: options.scopeKey,
 		respectVisibility: options.respectVisibility,
 		orpc: options.orpc,
 		maxEvents: 1,

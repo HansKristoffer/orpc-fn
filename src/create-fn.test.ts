@@ -797,6 +797,61 @@ describe('expected errors in logs and spans', () => {
 		return { lines, logger, spans, fakeOtel }
 	}
 
+	test('errorMessages none keeps failure classification without recording exception text', async () => {
+		const { lines, logger, spans, fakeOtel } = capture()
+		const secret = 'sensitive database detail'
+		const defect = new Error(secret)
+		const factory = createFn({
+			procedures: { public: os },
+			default: 'public',
+			logger,
+			otel: fakeOtel,
+			errorMessages: 'none',
+			onCompleted() {
+				throw defect
+			},
+			spanAttributes() {
+				throw defect
+			},
+			pubsub: {
+				transport: {
+					...memoryTransport(),
+					publish: async () => {
+						throw defect
+					}
+				}
+			}
+		})
+		const child = factory.fn({
+			name: 'doc.get',
+			handler: () => {
+				throw defect
+			}
+		})
+		const parent = factory.fn({
+			name: 'doc.read',
+			handler: ({ call }) => call(child)
+		})
+		await expect(call(parent, undefined)).rejects.toBe(defect)
+		const feed = factory.createPublisher({
+			name: 'doc.feed',
+			channel: 'docs',
+			eventSchema: z.object({}),
+			safePublish: true
+		})
+		await feed.publish({})
+		expect(
+			lines.some(
+				([level, attrs]) => level === 'error' && attrs?.error_type === 'Error'
+			)
+		).toBe(true)
+		expect(
+			spans.some((span) => span.status?.code === otel.SpanStatusCode.ERROR)
+		).toBe(true)
+		expect(spans.every((span) => span.exceptions === 0)).toBe(true)
+		expect(JSON.stringify({ lines, spans })).not.toContain(secret)
+		await factory.shutdown()
+	})
 	test('an expected error logs its code, keeps its text out of the span, and errorMessages hides it from the log', async () => {
 		const { lines, logger, spans, fakeOtel } = capture()
 		const { fn } = createFn({
@@ -1237,4 +1292,52 @@ describe('startup and route validation', () => {
 			renderStreamManifest([], { format: 'ts', name: 'x = 1; evil()' })
 		).toThrow('valid JavaScript identifier')
 	})
+})
+
+test('requiredGuardValues refuses missing resolved decisions and leaves other guards optional', async () => {
+	const config = {
+		procedures: { staff: os },
+		guards: {
+			permission: (_value: string) => {},
+			flag: (_value: string) => false
+		},
+		logger: () => quiet
+	}
+	const factory = createFn({ ...config, requiredGuardValues: ['permission'] })
+	expect(() =>
+		createFn({ ...config, requiredGuardValues: ['typo'] as never })
+	).toThrow('configured guards')
+	expect(() =>
+		createFn({ ...config, requiredGuardValues: 'permission' as never })
+	).toThrow('array')
+	const base = {
+		name: 'staff.check',
+		procedure: 'staff',
+		handler: () => true
+	} as const
+	expect(() => factory.fn({ ...base, permission: undefined as never })).toThrow(
+		'requires a value'
+	)
+	expect(() =>
+		factory.fn({ ...base, guardResolvers: { permission: undefined as never } })
+	).toThrow('must be a function')
+	for (const permission of [() => undefined, async () => undefined]) {
+		const child = factory.fn({
+			...base,
+			guardResolvers: { permission: permission as never }
+		})
+		const parent = factory.fn({
+			...base,
+			name: 'staff.parent',
+			handler: ({ call }) => call(child)
+		})
+		await expect(call(parent, undefined)).rejects.toMatchObject({
+			code: 'FORBIDDEN'
+		})
+	}
+	const ok = factory.fn({
+		...base,
+		guardResolvers: { permission: () => 'staff.read', flag: () => undefined }
+	})
+	expect(await call(ok, undefined)).toBe(true)
 })

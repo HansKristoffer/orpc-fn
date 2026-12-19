@@ -116,6 +116,7 @@ type RuntimeOptions = {
 		string,
 		((params: Record<string, unknown>) => unknown) | undefined
 	>
+	requiredGuardValues?: readonly string[]
 	guards?: Record<
 		string,
 		(value: unknown, params: GuardParams<unknown, unknown>) => unknown
@@ -131,7 +132,7 @@ type RuntimeOptions = {
 	}) => Record<string, AttributeValue | undefined>
 	onCompleted?: (event: FnCompletedEvent) => LogAttributes | undefined
 	isExpectedError?: (error: unknown) => boolean
-	errorMessages?: 'all' | 'unexpected'
+	errorMessages?: 'all' | 'unexpected' | 'none'
 	routePolicy?: (route: Record<string, unknown>) => void
 	pubsub?: PubSubRuntimeOptions
 	audit?: RuntimeAuditConfig
@@ -193,7 +194,8 @@ export type CreateFnOptions<
 		never
 	>,
 	TReserved extends PropertyKey = HandlerParamKey,
-	TAudit = undefined
+	TAudit = undefined,
+	TRequired extends string = never
 > = {
 	/** Named oRPC builders, e.g. `{ public: os.$context<Ctx>(), protected: authed }`. */
 	procedures: TProcedures
@@ -229,6 +231,7 @@ export type CreateFnOptions<
 	 * Keys must not reuse route options. False denies, true or void allows.
 	 */
 	guards?: TGuards &
+		Record<NoInfer<TRequired>, unknown> &
 		Record<
 			string,
 			Guard<
@@ -244,6 +247,10 @@ export type CreateFnOptions<
 			ReservedOptionKey,
 			'orpc-fn: this guard name is a route option'
 		>
+	/** Reject missing resolver results for these guards. Use routePolicy to require the declaration. */
+	requiredGuardValues?: [TRequired] extends [never]
+		? never
+		: readonly TRequired[]
 	/**
 	 * Typed route metadata contract: `meta: defineMeta<AppMeta>()`.
 	 * Route declarations place values inside their own `meta` object.
@@ -276,9 +283,10 @@ export type CreateFnOptions<
 	/**
 	 * `'unexpected'` leaves the message of expected errors and aborts out of
 	 * `fn.completed` (caller text may name what they asked for);
+	 * 'none' also omits defect messages and exceptions from built-in logs and spans.
 	 * `error_code` and `error_type` stay. Default: `'all'`.
 	 */
-	errorMessages?: 'all' | 'unexpected'
+	errorMessages?: 'all' | 'unexpected' | 'none'
 	/**
 	 * Sees every route (`fn`, `fnLive`, pub/sub subscriptions) when it is
 	 * defined; throw to reject it, e.g. a protected route with no permission:
@@ -311,13 +319,15 @@ type Definition<
 		never,
 		never
 	>,
-	TAuditMeta extends Record<string, unknown> | undefined = undefined
+	TAuditMeta extends Record<string, unknown> | undefined = undefined,
+	TRequired extends string = never
 > = {
 	procedures: { [K in keyof TProcedures]: ProcedureSpecOf<TProcedures[K]> }
 	default: TDefault
 	extras: TExtras
 	extrasByProcedure: TScoped
 	guards: TGuards
+	requiredGuardValues: TRequired
 	meta: TMeta
 	tag: TTag
 	span: SpanOf<TOtel>
@@ -506,7 +516,8 @@ export function createFn<
 		never
 	>,
 	TAuditMeta extends Record<string, unknown> = Record<string, unknown>,
-	TAudit extends object = Record<never, never>
+	TAudit extends object = Record<never, never>,
+	const TRequired extends string = never
 >(
 	options: CreateFnOptions<
 		TProcedures,
@@ -519,9 +530,11 @@ export function createFn<
 		TLogger,
 		TScoped,
 		ReservedKeysFor<NoInfer<TAudit>>,
-		TAudit & AuditConfig<TProcedures, TMeta, TAuditMeta>
+		TAudit & AuditConfig<TProcedures, TMeta, TAuditMeta>,
+		TRequired
 	> &
-		FiniteExtras<NoInfer<TExtras>, ReservedKeysFor<NoInfer<TAudit>>>
+		FiniteExtras<NoInfer<TExtras>, ReservedKeysFor<NoInfer<TAudit>>> &
+		({ requiredGuardValues?: never } | { guards: unknown })
 ): FnFactory<
 	Definition<
 		TProcedures,
@@ -533,12 +546,16 @@ export function createFn<
 		TOtel,
 		TLogger,
 		TScoped,
-		AuditDefFor<TAudit, TAuditMeta>
+		AuditDefFor<TAudit, TAuditMeta>,
+		TRequired
 	>
 > {
 	const runtime = options as unknown as RuntimeOptions
+	const includeErrorMessages = runtime.errorMessages !== 'none'
 	const auditRuntime =
-		runtime.audit !== undefined ? createAuditRuntime(runtime.audit) : undefined
+		runtime.audit !== undefined
+			? createAuditRuntime(runtime.audit, includeErrorMessages)
+			: undefined
 	const hasAudit = auditRuntime !== undefined
 	const classify = classifyExpected(
 		runtime.isExpectedError,
@@ -562,7 +579,11 @@ export function createFn<
 		if (expected && runtime.isExpectedError) markExpected(error)
 		return expected ? 'expected' : 'defect'
 	}
-	const tracing = createTracing(runtime.otel, classifyError)
+	const tracing = createTracing(
+		runtime.otel,
+		classifyError,
+		includeErrorMessages
+	)
 	const defaultLogger = createDefaultLogger('fn')
 	const createLogger = (
 		scope: string,
@@ -583,11 +604,26 @@ export function createFn<
 	if (
 		runtime.errorMessages !== undefined &&
 		runtime.errorMessages !== 'all' &&
-		runtime.errorMessages !== 'unexpected'
+		runtime.errorMessages !== 'unexpected' &&
+		runtime.errorMessages !== 'none'
 	)
-		throw new TypeError("orpc-fn: errorMessages must be 'all' or 'unexpected'")
+		throw new TypeError(
+			"orpc-fn: errorMessages must be 'all', 'unexpected' or 'none'"
+		)
 	const guards = runtime.guards ?? {}
 	const isGuard = (option: string) => Object.hasOwn(guards, option)
+	if (
+		runtime.requiredGuardValues !== undefined &&
+		!Array.isArray(runtime.requiredGuardValues)
+	)
+		throw new TypeError('orpc-fn: requiredGuardValues must be an array')
+	const required = new Set(runtime.requiredGuardValues)
+	for (const guard of required) {
+		if (typeof guard !== 'string' || !isGuard(guard))
+			throw new TypeError(
+				'orpc-fn: requiredGuardValues must name configured guards'
+			)
+	}
 	for (const guard of Object.keys(guards)) {
 		if (typeof guards[guard] !== 'function')
 			throw new TypeError(`orpc-fn: guard ${guard} must be a function`)
@@ -658,7 +694,7 @@ export function createFn<
 			audit: rawAudit,
 			route,
 			guardChecks
-		} = normalizeRoute(routeOptions, isGuard, allowedTags)
+		} = normalizeRoute(routeOptions, isGuard, allowedTags, required)
 		const key = procedure ?? runtime.default
 		if (key === undefined)
 			throw new Error(
@@ -706,6 +742,17 @@ export function createFn<
 				? result.then((resolved) => validateGuardResult(guard, resolved))
 				: validateGuardResult(guard, result)
 		}
+		const checkResolved = (
+			guard: string,
+			value: unknown,
+			params: GuardParams<unknown, unknown>
+		) => {
+			if (value !== undefined) return checkGuard(guard, value, params)
+			if (required.has(guard))
+				throw new ORPCError('FORBIDDEN', {
+					message: `Guard "${guard}" requires a value`
+				})
+		}
 		// Static guards, then resolved ones; may return a promise.
 		const guardStep = (
 			index: number,
@@ -718,13 +765,9 @@ export function createFn<
 			const [guard, resolver] = resolverEntries[index - guardChecks.length]!
 			const { input, context, signal } = params
 			const value = resolver({ input, context, signal })
-			if (isPromiseLike(value))
-				return value.then((resolved) =>
-					resolved === undefined
-						? undefined
-						: checkGuard(guard, resolved, params)
-				)
-			return value === undefined ? undefined : checkGuard(guard, value, params)
+			return isPromiseLike(value)
+				? value.then((resolved) => checkResolved(guard, resolved, params))
+				: checkResolved(guard, value, params)
 		}
 		const guardCount = guardChecks.length + resolverEntries.length
 		const runGuardsFrom = (
@@ -904,7 +947,7 @@ export function createFn<
 					}
 				} catch (error) {
 					state.logger.warn('spanAttributes hook failed', {
-						error: errorMessageOf(error)
+						...(includeErrorMessages ? { error: errorMessageOf(error) } : {})
 					})
 				}
 			}
@@ -1103,7 +1146,7 @@ export function createFn<
 				extra = runtime.onCompleted(event)
 			} catch (hookError) {
 				logger.warn('onCompleted hook failed', {
-					error: errorMessageOf(hookError)
+					...(includeErrorMessages ? { error: errorMessageOf(hookError) } : {})
 				})
 			}
 		}
@@ -1127,7 +1170,8 @@ export function createFn<
 				base,
 				errorAttributes(
 					error,
-					!(outcome !== 'defect' && runtime.errorMessages === 'unexpected')
+					includeErrorMessages &&
+						!(outcome !== 'defect' && runtime.errorMessages === 'unexpected')
 				)
 			)
 		}
@@ -1148,6 +1192,7 @@ export function createFn<
 		tracing,
 		createLogger,
 		pubsub: runtime.pubsub,
+		includeErrorMessages,
 		auditOf
 	})
 
@@ -1195,7 +1240,8 @@ export function createFn<
 			TOtel,
 			TLogger,
 			TScoped,
-			AuditDefFor<TAudit, TAuditMeta>
+			AuditDefFor<TAudit, TAuditMeta>,
+			TRequired
 		>
 	>
 }

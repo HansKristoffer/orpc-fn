@@ -5,6 +5,7 @@ Run these from the repository with `bun examples/adoption/core.ts`, `tenant-live
 | Example | Boundary | Required peers |
 | --- | --- | --- |
 | `core.ts` | Hono with no live transport; a job/script using `createCall` | Core peers, Hono and the Hono adapter peers |
+| [`site-board.ts`](site-board.ts) | Two partners, site-scoped employee, till and API client, audit and revocation on live updates. Run with `bun test examples/adoption`. | Core peers |
 | `tenant-live.ts` | Separate tenant-aware subscription/publication resolvers and a namespace | Core peers |
 | `revisions.ts` | Reducer skips snapshot/replay overlap and reloads when revisions skip | Core peers |
 | `mcp.ts` | Real SDK registration with explicit tool selection | Core peers, SDK 1.32+, `@orpc/zod`, `@orpc/json-schema` |

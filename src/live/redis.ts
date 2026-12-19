@@ -5,6 +5,20 @@ import {
 	type PubSubTransportStats
 } from './transport.js'
 
+/** Optional Redis Cluster layout. A batch must share one nonempty hash tag. */
+export type RedisClusterOptions = {
+	/** Prefix physical channels and their backlogs with `{tag}:`. Use a cluster-aware command client for shard routing. */
+	clusterHashTag?: string | ((channel: string) => string) | undefined
+}
+
+function channelPrefix(tag: string): string {
+	if (typeof tag !== 'string' || !tag || /[{}]/.test(tag))
+		throw new TypeError(
+			'orpc-fn: clusterHashTag must be nonempty and contain no braces'
+		)
+	return `{${tag}}:`
+}
+
 export type RedisSend = (command: string, args: string[]) => Promise<unknown>
 
 function isNoScriptError(error: unknown) {
@@ -127,15 +141,25 @@ type ChannelState = {
  * opens the next generation. Nothing from an old connection can reach the
  * channels of a new one.
  */
-export function createRedisTransport(driver: {
-	send: RedisSend
-	connectSubscriber: (
-		handlers: SubscriberHandlers
-	) => Promise<SubscriberConnection>
-}): PubSubTransport & {
+export function createRedisTransport(
+	driver: RedisClusterOptions & {
+		send: RedisSend
+		connectSubscriber: (
+			handlers: SubscriberHandlers
+		) => Promise<SubscriberConnection>
+	}
+): PubSubTransport & {
 	close(): Promise<void>
 	stats(): PubSubTransportStats
 } {
+	const tag = driver.clusterHashTag
+	const fixedPrefix =
+		tag === undefined || typeof tag === 'function' ? '' : channelPrefix(tag)
+	const prefix =
+		typeof tag === 'function'
+			? (channel: string) => channelPrefix(tag(channel))
+			: () => fixedPrefix
+	const physical = (channel: string) => prefix(channel) + channel
 	const publishScript = createLuaScript(driver.send, PUBLISH_LUA)
 	const channels = new Map<string, ChannelState>()
 	let totalListeners = 0
@@ -247,9 +271,10 @@ export function createRedisTransport(driver: {
 			const [first] = messages
 			if (!first) return
 			if (messages.length === 1 && !backlog) {
-				await driver.send('PUBLISH', [first.channel, first.payload])
+				await driver.send('PUBLISH', [physical(first.channel), first.payload])
 				return
 			}
+			let batchPrefix: string | undefined
 			const keys: string[] = []
 			const slots = new Map<string, number>()
 			const args = [
@@ -260,7 +285,14 @@ export function createRedisTransport(driver: {
 				const { channel, payload } = messages[i]!
 				let slot = slots.get(channel)
 				if (slot === undefined) {
-					keys.push(channel, backlogKey(channel))
+					const group = prefix(channel)
+					if (batchPrefix !== undefined && group !== batchPrefix)
+						throw new RangeError(
+							'orpc-fn: atomic publication requires one clusterHashTag across all channels'
+						)
+					batchPrefix = group
+					const key = group + channel
+					keys.push(key, backlogKey(key))
 					slot = keys.length / 2
 					slots.set(channel, slot)
 				}
@@ -270,7 +302,7 @@ export function createRedisTransport(driver: {
 		},
 		async readBacklog(channel) {
 			const items = await driver.send('LRANGE', [
-				backlogKey(channel),
+				backlogKey(physical(channel)),
 				'0',
 				'-1'
 			])
@@ -279,7 +311,8 @@ export function createRedisTransport(driver: {
 				? items
 				: items.map(String)
 		},
-		async subscribe(channel, listener, onLost, options) {
+		async subscribe(logicalChannel, listener, onLost, options) {
+			const channel = physical(logicalChannel)
 			const entry: Entry = {
 				listener,
 				onLost,

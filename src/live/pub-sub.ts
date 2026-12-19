@@ -233,12 +233,13 @@ export type CreatePubSub<TDef extends FnDefinition> = <
 	TKey extends keyof TDef['procedures'] & string = TDef['default']
 >(
 	options: PubSubOptions<TDef, TInputSchema, TEventSchema, NoInfer<TKey>> &
-		GuardOptions<TDef['guards']> & {
+		GuardOptions<TDef['guards'], TDef['requiredGuardValues']> & {
 			meta?: TDef['meta']
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				z.output<TInputSchema>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: FnRouteAudit<TDef, z.output<TInputSchema>, NoInfer<TKey>>
 		} & /** Which `procedures` builder the subscribe route uses. */ ProcedureOption<
@@ -324,6 +325,7 @@ export type PubSubRuntimeOptions = {
 export type LiveRuntimeOptions = {
 	fn: (options: Record<string, unknown>) => import('@orpc/server').AnyProcedure
 	tracing: Tracing
+	includeErrorMessages?: boolean
 	createLogger: (scope: string, span: SpanLike | undefined) => FnLogger
 	pubsub?: PubSubRuntimeOptions | undefined
 	auditOf?: (context: unknown) => AuditInvocationHandle | undefined
@@ -736,6 +738,10 @@ type OpeningSubscriber = {
 /** @internal */
 export function createLiveRuntime(options: LiveRuntimeOptions) {
 	const { tracing, createLogger } = options
+	const errorDetail = (error: unknown) =>
+		options.includeErrorMessages === false
+			? {}
+			: { error: errorMessageOf(error) }
 	const logger = createLogger('pubsub', undefined)
 	let terminated = false
 	let shutdownPromise: Promise<void> | undefined
@@ -810,9 +816,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 	const releaseTransport = (release: (() => Promise<void>) | null) => {
 		if (!release) return
 		const task = Promise.resolve(release()).catch((error) => {
-			logger.warn('Failed to release subscription', {
-				error: errorMessageOf(error)
-			})
+			logger.warn('Failed to release subscription', errorDetail(error))
 		})
 		releases.add(task)
 		void task.finally(() => releases.delete(task))
@@ -910,7 +914,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 			} catch (error) {
 				logger.warn('pubsub.publish_failed', {
 					name,
-					...errorAttributes(error)
+					...errorAttributes(error, options.includeErrorMessages)
 				})
 			}
 		}
@@ -1012,7 +1016,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							report.parseError('ingress', error)
 							logger.warn('pubsub.message_dropped', {
 								channel,
-								...errorAttributes(error)
+								...errorAttributes(error, options.includeErrorMessages)
 							})
 						}
 					}
@@ -1056,7 +1060,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 							}
 							logger.error('pubsub.subscription_lost', {
 								channel,
-								...errorAttributes(error)
+								...errorAttributes(error, options.includeErrorMessages)
 							})
 							scheduleResubscribe('lost')
 						},
@@ -1077,7 +1081,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				} catch (error) {
 					logger.error('pubsub.subscribe_failed', {
 						channel,
-						...errorAttributes(error)
+						...errorAttributes(error, options.includeErrorMessages)
 					})
 					scheduleResubscribe('subscribe-failed')
 				}
@@ -1264,9 +1268,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				accept: filterFn && ((data) => filterFn({ input, data })),
 				overflowMarker: lossMarker,
 				onFilterError: (error) =>
-					subscriberLogger.error('Error processing message', {
-						error: errorMessageOf(error)
-					}),
+					subscriberLogger.error(
+						'Error processing message',
+						errorDetail(error)
+					),
 				onDrop: () => {
 					droppedCount++
 					report.drop('delivery')
@@ -1427,7 +1432,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 						replayGap = true
 						subscriberLogger.warn('pubsub.replay_failed', {
 							channel: channelName,
-							...errorAttributes(error)
+							...errorAttributes(error, options.includeErrorMessages)
 						})
 					}
 				}
@@ -1636,9 +1641,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				try {
 					matched = Boolean(predicate(subscriber.info))
 				} catch (error) {
-					logger.warn('Subscriber predicate failed during disconnect', {
-						error: errorMessageOf(error)
-					})
+					logger.warn(
+						'Subscriber predicate failed during disconnect',
+						errorDetail(error)
+					)
 					continue
 				}
 				if (!matched || !activeSubscribers.has(subscriber)) continue
@@ -1646,9 +1652,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					subscriber.stop()
 					closedCount++
 				} catch (error) {
-					logger.warn('Subscriber cleanup failed during disconnect', {
-						error: errorMessageOf(error)
-					})
+					logger.warn(
+						'Subscriber cleanup failed during disconnect',
+						errorDetail(error)
+					)
 				}
 			}
 			for (const entry of [...opening.values()]) {
@@ -1663,9 +1670,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 				try {
 					matched = Boolean(predicate(entry.info))
 				} catch (error) {
-					logger.warn('Subscriber predicate failed during disconnect', {
-						error: errorMessageOf(error)
-					})
+					logger.warn(
+						'Subscriber predicate failed during disconnect',
+						errorDetail(error)
+					)
 					continue
 				}
 				if (!matched || entry.activated || entry.disconnected) continue
@@ -1674,9 +1682,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					entry.stop()
 					closedCount++
 				} catch (error) {
-					logger.warn('Subscriber cleanup failed during disconnect', {
-						error: errorMessageOf(error)
-					})
+					logger.warn(
+						'Subscriber cleanup failed during disconnect',
+						errorDetail(error)
+					)
 				}
 			}
 			return closedCount
@@ -1691,9 +1700,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions) {
 					cleanup()
 				} catch (error) {
 					// A failed cleanup must not stop the drain.
-					logger.warn('Subscriber cleanup failed during drain', {
-						error: errorMessageOf(error)
-					})
+					logger.warn(
+						'Subscriber cleanup failed during drain',
+						errorDetail(error)
+					)
 				}
 			}
 			if (drain === undefined) {

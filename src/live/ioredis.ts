@@ -1,4 +1,4 @@
-import { createRedisTransport } from './redis.js'
+import { createRedisTransport, type RedisClusterOptions } from './redis.js'
 
 /** The part of an ioredis `Redis` client this transport uses. */
 export interface IORedisLike {
@@ -35,10 +35,15 @@ export interface IORedisLike {
  */
 export function ioredisTransport(
 	client: IORedisLike,
-	options: { subscriber?: IORedisLike; onError?: (error: Error) => void } = {}
+	options: RedisClusterOptions & {
+		subscriber?: IORedisLike
+		onError?: (error: Error) => void
+	} = {}
 ) {
 	return createRedisTransport({
-		send: (command, args) => client.call(command, ...args),
+		clusterHashTag: options.clusterHashTag,
+		// ioredis looks up cluster key positions by lowercase command name.
+		send: (command, args) => client.call(command.toLowerCase(), ...args),
 		async connectSubscriber(handlers) {
 			const owned = !options.subscriber
 			const subscriber = options.subscriber ?? client.duplicate()

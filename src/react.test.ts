@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, jest, describe, expect, test } from 'bun:test'
 import {
 	focusManager,
 	QueryClient,
@@ -212,7 +212,7 @@ describe('useLiveQuery', () => {
 		await hook.unmount()
 	})
 
-	test('a stream that connects during an uncommitted render keeps the input it opened with', async () => {
+	test.each([false, true])('suspended switch (scoped %s)', async (scoped) => {
 		const stream = createTestStream<Item>()
 		let release!: () => void
 		const gate = new Promise<void>((resolve) => {
@@ -227,7 +227,9 @@ describe('useLiveQuery', () => {
 		})
 		const never = new Promise<never>(() => {})
 		function Probe(props: { input: { id: string }; suspend: boolean }) {
-			useLiveQuery(props.input, options, subscribe)
+			useLiveQuery(props.input, options, subscribe, {
+				scopeKey: scoped ? props.input.id : undefined
+			})
 			if (props.suspend) use(never)
 			return null
 		}
@@ -254,7 +256,10 @@ describe('useLiveQuery', () => {
 		const first = await stream.opened(1)
 		expect(first.input).toEqual({ id: '1' })
 		await act(() => first.push({ id: '1', name: 'from-1' }))
-		expect(queryClient.getQueryData<Item>(['item', '2'])).toBeUndefined()
+		const key = (id: string) =>
+			scoped ? ['item', id, { orpcFnScope: id }] : ['item', id]
+		expect(queryClient.getQueryData<Item>(key('2'))).toBeUndefined()
+		expect(queryClient.getQueryData<Item>(key('1'))?.name).toBe('from-1')
 		await act(async () => renderer.unmount())
 	})
 })
@@ -301,4 +306,121 @@ describe('useQueryCacheOwner', () => {
 		expect(hook.queryClient.getQueryData(['me'])).toBeUndefined()
 		await hook.unmount()
 	})
+})
+
+test('changing scope isolates live data even with the same input and a delayed seed', async () => {
+	const stream = createTestStream<string>()
+	const old = Promise.withResolvers<string>()
+	const next = Promise.withResolvers<string>()
+	const seeds: string[] = []
+	const hook = await renderHook(
+		(scopeKey: string) =>
+			useLiveQuery(
+				{},
+				() => ({
+					queryKey: ['board'],
+					queryFn: () => (scopeKey === 'north' ? old.promise : next.promise)
+				}),
+				stream.subscribe,
+				{ scopeKey, onSeed: (value) => seeds.push(value) }
+			),
+		'north' as string
+	)
+	const north = await stream.opened()
+	await act(() => north.push('north event'))
+	await hook.rerender('south')
+	const south = await stream.opened(2)
+	expect(north.closed).toBe(true)
+	expect(south.input).toEqual({})
+	expect(hook.result.current.data).toBeUndefined()
+	await act(async () => old.resolve('north seed'))
+	expect(seeds).toEqual([])
+	await act(async () => next.resolve('south seed'))
+	expect(seeds).toEqual(['south seed'])
+	await act(() => south.push('south event'))
+	expect(
+		hook.queryClient.getQueryData<string>(['board', { orpcFnScope: 'south' }])
+	).toBe('south event')
+	await hook.unmount()
+	expect(south.closed).toBe(true)
+})
+
+test('an inherited placeholder cannot carry data into another scope when keepPreviousData is off', async () => {
+	const stream = createTestStream<string>()
+	const next = Promise.withResolvers<string>()
+	const hook = await renderHook(
+		(scopeKey: string) =>
+			useLiveQuery(
+				{},
+				() => ({
+					queryKey: ['board'],
+					queryFn: async () => (scopeKey === 'north' ? 'north' : next.promise),
+					placeholderData: (previous: string | undefined) => previous
+				}),
+				stream.subscribe,
+				{ scopeKey, keepPreviousData: false }
+			),
+		'north' as string
+	)
+	await act(() => hook.queryClient.refetchQueries())
+	expect(hook.result.current.data).toBe('north')
+	await hook.rerender('south')
+	expect(hook.result.current.data).toBeUndefined()
+	await act(async () => next.resolve('south'))
+	await hook.unmount()
+})
+
+test('switching scope retires debounced invalidations and uses new domain keys', async () => {
+	const stream = createTestStream<{ domain: 'board' }>()
+	jest.useFakeTimers()
+	try {
+		const hook = await renderHook(
+			(scopeKey: string) =>
+				useInvalidationStream({}, stream.subscribe, {
+					scopeKey,
+					domains: {
+						board: { debounceMs: 100, queryKeys: [['board', scopeKey]] }
+					}
+				}),
+			'north' as string
+		)
+		hook.queryClient.setQueryData(['board', 'north'], 1)
+		hook.queryClient.setQueryData(['board', 'south'], 2)
+		const first = await stream.opened()
+		await act(() => first.push({ domain: 'board' }))
+		await hook.rerender('south')
+		expect(first.closed).toBe(true)
+		jest.advanceTimersByTime(100)
+		expect(
+			hook.queryClient.getQueryState(['board', 'north'])?.isInvalidated
+		).toBe(false)
+		await act(() => stream.push({ domain: 'board' }))
+		jest.advanceTimersByTime(100)
+		expect(
+			hook.queryClient.getQueryState(['board', 'south'])?.isInvalidated
+		).toBe(true)
+		await hook.unmount()
+	} finally {
+		jest.useRealTimers()
+	}
+})
+
+test('unscoped queries keep an explicit placeholder when previous data is disabled', async () => {
+	const stream = createTestStream<string>()
+	const hook = await renderHook(
+		() =>
+			useLiveQuery(
+				{},
+				() => ({
+					queryKey: ['board'],
+					queryFn: async () => 'seed',
+					placeholderData: 'loading'
+				}),
+				stream.subscribe,
+				{ enabled: false, keepPreviousData: false }
+			),
+		undefined
+	)
+	expect(hook.result.current.data).toBe('loading')
+	await hook.unmount()
 })

@@ -1,3 +1,4 @@
+import { createSiteBoard } from './site-board.js'
 import { expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -31,5 +32,50 @@ test('independent adoption examples execute', async () => {
 	} finally {
 		await client.close()
 		await server.close()
+	}
+})
+
+test('site board keeps assignments together, isolates partners and rechecks access on update', async () => {
+	const app = createSiteBoard()
+	const chef = app.as('chef'),
+		till = app.as('till'),
+		api = app.as('integration')
+	const north = { site: 'north' } as const
+	try {
+		expect(await api(app.board.procedure, north)).toEqual({ menu: 'Pasta' })
+		expect(await chef(app.board.procedure, { site: 'south' })).toEqual({
+			menu: 'Salad'
+		})
+		await expect(
+			chef(app.publish, { site: 'south', menu: 'Toast' })
+		).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		await expect(
+			till(app.publish, { ...north, menu: 'Toast' })
+		).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		const stream = await till(app.board.subscribe, north)
+		try {
+			expect((await stream.next()).value).toEqual({ menu: 'Soup' })
+			await chef(app.publish, { ...north, menu: 'Toast' })
+			expect((await stream.next()).value).toEqual({ menu: 'Toast' })
+			expect(await api(app.board.procedure, north)).toEqual({ menu: 'Pasta' })
+			app.revoke('till')
+			await chef(app.publish, { ...north, menu: 'Sandwich' })
+			await expect(stream.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+			await expect(till(app.board.procedure, north)).rejects.toMatchObject({
+				code: 'UNAUTHORIZED'
+			})
+			expect(
+				app.events.some(
+					(event) =>
+						event.route.streamPhase === 'revoked' &&
+						event.actor.id === 'till' &&
+						event.tenantId === 'a'
+				)
+			).toBe(true)
+		} finally {
+			await stream.return(undefined)
+		}
+	} finally {
+		await app.shutdown()
 	}
 })

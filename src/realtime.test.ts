@@ -11,9 +11,21 @@ import {
 	createInvalidationCoordinator,
 	createSubscriptionRunner,
 	type LiveConnectionStatus,
-	nextReconnectDelayMs
+	nextReconnectDelayMs,
+	rawQueryOptions
 } from './realtime.js'
 import { createTestStream } from './vue/testing.js'
+
+test('scoped queries require the same cache hashing for seeds and stream writes', () => {
+	for (const overrides of [
+		{ queryHash: 'fixed' },
+		{ queryKeyHashFn: () => 'fixed' }
+	]) {
+		const raw = { queryKey: ['board'], ...overrides }
+		expect(rawQueryOptions(raw)).toBe(raw)
+		expect(() => rawQueryOptions(raw, 'north')).toThrow('scoped live query')
+	}
+})
 
 describe('nextReconnectDelayMs', () => {
 	test('escalates exponentially from 1s and caps the delay at 15s', () => {

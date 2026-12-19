@@ -443,6 +443,15 @@ export type LiveQueryOptionsArg<TStreamEvent, TData, TOptions> = [
 
 /** The part of a TanStack `QueryClient` a live query writes through. */
 type LiveQueryCache = {
+	getQueryCache(): {
+		find(filters: { queryKey: QueryKeyLike }):
+			| {
+					getObserversCount(): number
+					isDisabled(): boolean
+					cancel(options: { revert: boolean }): Promise<void>
+			  }
+			| undefined
+	}
 	getQueryData(queryKey: QueryKeyLike): unknown
 	setQueryData(queryKey: QueryKeyLike, data: unknown): unknown
 }
@@ -455,12 +464,37 @@ type LiveQueryCache = {
 export type RawQueryOptions<TRouteData> = {
 	queryKey: QueryKeyLike
 	queryFn?: (context: unknown) => Promise<TRouteData>
+	placeholderData?: unknown
 	enabled?: unknown
 	meta?: Record<string, unknown>
 }
 
-export const rawQueryOptions = <TRouteData>(options: unknown) =>
-	options as RawQueryOptions<TRouteData>
+export function validateScopeKey(scopeKey: string | undefined) {
+	if (scopeKey !== undefined && typeof scopeKey !== 'string')
+		throw new TypeError('orpc-fn: scopeKey must be a string')
+	return scopeKey
+}
+
+/** Append the local scope so route-prefix invalidation still matches. */
+export function rawQueryOptions<TRouteData>(
+	options: unknown,
+	scopeKey?: string
+): RawQueryOptions<TRouteData> {
+	const raw = options as RawQueryOptions<TRouteData>
+	if (validateScopeKey(scopeKey) === undefined) return raw
+	if (
+		('queryHash' in raw && raw.queryHash !== undefined) ||
+		('queryKeyHashFn' in raw && raw.queryKeyHashFn !== undefined)
+	)
+		throw new TypeError(
+			'orpc-fn: a scoped live query cannot use queryHash or a per-query queryKeyHashFn'
+		)
+	return {
+		...raw,
+		queryKey: [...raw.queryKey, { orpcFnScope: scopeKey }],
+		meta: { ...raw.meta, orpcFnScope: scopeKey }
+	}
+}
 
 /**
  * The query a live query runs: the HTTP seed (converted by `select`,
@@ -477,19 +511,34 @@ export function liveQueryOptions<TInput, TRouteData, TData>(
 		>
 		enabled: unknown
 		queryClient: LiveQueryCache
+		isCurrentScope: () => boolean
 		/** TanStack's `keepPreviousData`, passed in so this file imports no TanStack package. */
-		placeholderData: unknown
+		placeholderData: (previous: unknown) => unknown
 	}
 ): Record<string, unknown> {
 	const { select, onSeed, mergeSeed, keepPreviousData } = live.options
 	const { queryFn: fetch, queryKey } = raw
 	// The cache is read after the request resolves: stream events can arrive
 	// while it is in flight.
+	const scoped = raw.meta?.orpcFnScope !== undefined
 	const queryFn =
-		fetch && (select || onSeed || mergeSeed)
-			? async (context: unknown): Promise<TData> => {
+		typeof fetch === 'function' && (scoped || select || onSeed || mergeSeed)
+			? async (context: { signal: AbortSignal }): Promise<TData> => {
+					// A prefix refetch can revisit inactive keys with the new session's credentials.
+					if (scoped) {
+						const { signal } = context
+						const query = live.queryClient.getQueryCache().find({ queryKey })
+						if (
+							query &&
+							(!live.isCurrentScope() ||
+								(query.getObserversCount() === 0 && !query.isDisabled()))
+						)
+							void query.cancel({ revert: true })
+						if (signal.aborted) throw signal.reason
+					}
 					const fetched = await fetch(context)
-					onSeed?.(fetched, live.input)
+					if (scoped && context.signal.aborted) throw context.signal.reason
+					if (live.isCurrentScope()) onSeed?.(fetched, live.input)
 					// Without `select` the route output is the cache type.
 					const data = select ? select(fetched) : (fetched as unknown as TData)
 					return mergeSeed
@@ -500,13 +549,25 @@ export function liveQueryOptions<TInput, TRouteData, TData>(
 						: data
 				}
 			: fetch
+	const placeholder =
+		keepPreviousData === false ? raw.placeholderData : live.placeholderData
 	return {
 		...raw,
 		...(queryFn ? { queryFn } : {}),
 		enabled: live.enabled,
-		...(keepPreviousData === false
-			? {}
-			: { placeholderData: live.placeholderData }),
+		...(typeof placeholder === 'function'
+			? {
+					placeholderData: (
+						data: unknown,
+						previous?: { meta?: Record<string, unknown> }
+					) =>
+						previous?.meta?.orpcFnScope === raw.meta?.orpcFnScope
+							? placeholder(data, previous)
+							: undefined
+				}
+			: scoped
+				? { placeholderData: undefined }
+				: {}),
 		staleTime: Number.POSITIVE_INFINITY,
 		meta: { ...raw.meta, live: true }
 	}

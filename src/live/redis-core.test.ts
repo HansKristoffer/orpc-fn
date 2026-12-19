@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
+import { Command, Redis } from 'ioredis'
 import { ioredisTransport, type IORedisLike } from './ioredis.js'
 import {
 	createRedisTransport,
@@ -354,4 +355,52 @@ test('subscribe during a failing unsubscribe still succeeds cleanly', async () =
 	const stop2 = await resub
 	expect(transport.stats().channels).toBe(1)
 	await stop2()
+})
+
+test('cluster tags reject mixed batches before sending and cannot contain braces', async () => {
+	const sent: string[] = []
+	const driver = {
+		send: async (command: string) => {
+			sent.push(command)
+		},
+		connectSubscriber: async () => {
+			throw Error('unused')
+		}
+	}
+	expect(() =>
+		createRedisTransport({ ...driver, clusterHashTag: '{bad}' })
+	).toThrow('clusterHashTag')
+	const transport = createRedisTransport({
+		...driver,
+		clusterHashTag: (channel) => channel
+	})
+	await expect(
+		transport.publish([
+			{ channel: 'a', payload: '1' },
+			{ channel: 'b', payload: '2' }
+		])
+	).rejects.toThrow('one clusterHashTag')
+	await expect(transport.readBacklog('')).rejects.toThrow('clusterHashTag')
+	expect(sent).toEqual([])
+	await transport.close()
+})
+
+test('ioredis can route tagged scripts and backlog reads directly to their slot', async () => {
+	const slots: Array<number | null> = []
+	const client: IORedisLike = new Redis({ lazyConnect: true })
+	client.call = async (command: string, ...args: string[]) => {
+		if (command.toLowerCase() === 'script') return 'digest'
+		slots.push(new Command(command, args).getSlot())
+		return []
+	}
+	const transport = ioredisTransport(client, { clusterHashTag: 'north' })
+	await transport.publish([{ channel: 'board', payload: 'update' }], {
+		size: 1,
+		ttlSeconds: 10
+	})
+	await transport.readBacklog('board')
+	expect(slots[0]).toBeNumber()
+	expect(slots[1]).toBe(slots[0])
+	await transport.close()
+	client.disconnect()
 })

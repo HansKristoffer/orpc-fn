@@ -40,8 +40,8 @@ export type ScopedChangeBus<
 > = PubSub<TDef, TInputSchema, TEventSchema, TKey> & {
 	channel: ChangeBusChannel<AnyFnContext<TDef>, TScopeEvent>
 	/**
-	 * The full channel name for a scope, namespace included:
-	 * `backlogKey(bus.channelFor({ organizationId }))` reads its backlog.
+	 * The logical channel name includes the namespace.
+	 * `transport.readBacklog(bus.channelFor({ organizationId }))` applies any cluster hash tag.
 	 */
 	channelFor: (scope: TScopeEvent) => string
 }
@@ -80,7 +80,7 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 	>(
 		options: PublisherConfig &
 			ChannelQueueOptions &
-			GuardOptions<TDef['guards']> &
+			GuardOptions<TDef['guards'], TDef['requiredGuardValues']> &
 			ProcedureOption<TDef, TKey> & {
 				/** Channel prefix; the scope key is appended as `${prefix}:${scope}`. */
 				prefix: string
@@ -108,7 +108,8 @@ export function defineScopedChangeBus<TDef extends FnDefinition, TScopeEvent>(
 				guardResolvers?: GuardResolvers<
 					TDef['guards'],
 					z.output<TInputSchema>,
-					TDef['procedures'][NoInfer<TKey>]['current']
+					TDef['procedures'][NoInfer<TKey>]['current'],
+					TDef['requiredGuardValues']
 				>
 				audit?: FnRouteAudit<TDef, z.output<TInputSchema>, NoInfer<TKey>>
 			}
