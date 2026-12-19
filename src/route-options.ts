@@ -28,7 +28,8 @@ function schemaOption(schema: unknown, name: string): AnySchema | undefined {
 export function normalizeRoute(
 	options: Record<string, unknown>,
 	isGuard: (key: string) => boolean,
-	allowedTags?: ReadonlySet<string>
+	allowedTags?: ReadonlySet<string>,
+	required?: ReadonlySet<string>
 ) {
 	const {
 		handler,
@@ -66,6 +67,8 @@ export function normalizeRoute(
 			if (value !== undefined) route[option] = value
 		} else if (isGuard(option)) {
 			if (value !== undefined) guardChecks.push([option, value])
+			else if (required?.has(option))
+				throw new TypeError(`orpc-fn: guard "${option}" requires a value`)
 		} else
 			throw new TypeError(
 				`orpc-fn: unknown route option "${option}"; put application metadata in meta`
@@ -101,7 +104,7 @@ export function normalizeRoute(
 		)
 	const activeResolvers: Record<string, Resolver> = {}
 	for (const [guard, resolver] of Object.entries(guardResolvers)) {
-		if (resolver === undefined) continue
+		if (resolver === undefined && !required?.has(guard)) continue
 		if (!isGuard(guard))
 			throw new TypeError(`orpc-fn: unknown guard resolver "${guard}"`)
 		if (typeof resolver !== 'function')

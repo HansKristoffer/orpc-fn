@@ -370,13 +370,16 @@ export function createToolHandlers<
 					}
 					signal.addEventListener('abort', stopHeartbeat, { once: true })
 				}
-				const result = await callProcedure(
+				const output = await callProcedure(
 					tool.procedure,
 					validation?.value,
 					context,
 					'mcp',
 					signal
 				)
+				const result = tool.projectOutput
+					? await tool.projectOutput(output)
+					: output
 				if (options.formatResult) {
 					return await options.formatResult(result, tool)
 				}

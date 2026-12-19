@@ -481,3 +481,85 @@ describe('live query, pub/sub, and stream auditing', () => {
 		expect(events.at(-1)!.route.streamPhase).toBe('open')
 	})
 })
+
+test('required permission resolution covers patch updates, subscriptions, scoped buses and plain streams', async () => {
+	const transport = memoryTransport()
+	const events: AuditEvent[] = []
+	const factory = createFn({
+		procedures: { staff: os },
+		default: 'staff',
+		logger: () => quiet,
+		guards: { permission: (id: string) => id === 'a' },
+		requiredGuardValues: ['permission'],
+		audit: {
+			sink: (batch) => {
+				events.push(...batch)
+			},
+			onError: () => {},
+			resolveActor: () => ({ id: 'actor', type: 'user' })
+		},
+		pubsub: { transport }
+	})
+	let granted = true
+	const guarded = {
+		audit: true,
+		guardResolvers: {
+			permission: async () => (granted ? 'a' : (undefined as never))
+		}
+	} as const
+	const input = z.object({})
+	const feed = factory.fnLive({
+		...guarded,
+		name: 'board',
+		input,
+		output: z.number(),
+		handler: () => 1,
+		live: {
+			eventSchema: input,
+			channel: 'board',
+			stateSchema: z.number(),
+			emitSchema: z.string(),
+			transformerFn: () => fnLivePatch(2, 'update')
+		}
+	})
+	const stream = await call(feed.subscribe, {})
+	expect((await stream.next()).value).toBe(1)
+	granted = false
+	await feed.publish({})
+	await expect(stream.next()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+	expect(events.at(-1)?.route.streamPhase).toBe('revoked')
+	expect(transport.listenerCount('board')).toBe(0)
+	const scoped = defineScopedChangeBus(factory.createPubSub, {
+		subscribe: () => 'a',
+		publish: () => 'a'
+	})
+	const bus = scoped({
+		...guarded,
+		name: 'changes',
+		prefix: 'changes',
+		eventSchema: input
+	})
+	const raw = factory.createPubSub({
+		...guarded,
+		name: 'raw',
+		inputSchema: input,
+		eventSchema: input,
+		channel: 'raw',
+		authFn: true
+	})
+	const plain = factory.fn({
+		...guarded,
+		name: 'plain',
+		stream: true,
+		input,
+		handler: async function* () {
+			yield 1
+		}
+	})
+	await expect(call(plain, {})).rejects.toMatchObject({ code: 'FORBIDDEN' })
+	for (const route of [raw.subscribe, bus.subscribe]) {
+		await expect(call(route, {})).rejects.toMatchObject({ code: 'FORBIDDEN' })
+	}
+	expect(transport.stats().listeners).toBe(0)
+	await factory.shutdown()
+})

@@ -1,3 +1,4 @@
+import { projectMcpOutput } from '../mcp.js'
 import { expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/client'
 import {
@@ -614,5 +615,66 @@ test('MCP SDK v2 emits progress heartbeats and passes progress reporter to conte
 	} finally {
 		await client.close()
 		await mcp.close()
+	}
+})
+
+test('projected MCP tools advertise and deliver only the validated result', async () => {
+	const { fn } = createFn({ procedures: { public: os }, default: 'public' })
+	const route = fn({
+		name: 'board',
+		output: z.object({ count: z.number(), internal: z.string() }),
+		handler: () => ({ count: 5, internal: 'private' })
+	})
+	const server = new Server(
+		{ name: 'test', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	let fail = false
+	const projection = projectMcpOutput(route, {
+		outputSchema: z.object({ total: z.number(), internal: z.string() }),
+		projectOutput: (result) => ({
+			total: fail ? -1 : result.count,
+			internal: result.internal
+		})
+	})
+	expect(() =>
+		prepareMcpTools({ route }, { filter: () => true, outputs: [] })
+	).toThrow('missing output projection')
+	expect(() =>
+		prepareMcpTools(
+			{ route },
+			{ filter: () => true, outputs: [projection, projection] }
+		)
+	).toThrow('one projectMcpOutput')
+	registerMcpTools(
+		server,
+		{ route },
+		{
+			filter: () => true,
+			context: () => ({}),
+			outputs: [
+				{
+					...projection,
+					outputSchema: z.object({ total: z.number().nonnegative() })
+				}
+			]
+		}
+	)
+	const client = await connect(server)
+	try {
+		const { tools } = await client.listTools()
+		expect(tools[0]?.outputSchema?.properties).toEqual({
+			total: expect.anything()
+		})
+		const result = await client.callTool({ name: 'board' })
+		expect(result.content).toEqual([{ type: 'text', text: '{"total":5}' }])
+		expect(result.structuredContent).toEqual({ total: 5 })
+		fail = true
+		const error = await client.callTool({ name: 'board' })
+		expect(error.isError).toBe(true)
+		expect(JSON.stringify(error)).not.toContain('private')
+	} finally {
+		await client.close()
+		await server.close()
 	}
 })

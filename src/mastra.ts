@@ -1,3 +1,4 @@
+import type { AnySchema, InferSchemaOutput } from '@orpc/contract'
 import type { RequestContext } from '@mastra/core/request-context'
 import { createTool, type Tool } from '@mastra/core/tools'
 import type { AnyProcedure } from '@orpc/server'
@@ -14,6 +15,7 @@ import {
 	type ToolErrorOptions,
 	toolErrorText
 } from './tool-errors.js'
+import { prepareProjection, type ToolProjection } from './tool-output.js'
 import type { MaybePromise, ProcedureInput, ProcedureOutput } from './types.js'
 
 export { toToolName, type ToolErrorOptions }
@@ -55,10 +57,10 @@ export type MastraToolInput<TProc> =
 		: ProcedureInput<TProc>
 
 /** A Mastra tool typed by the procedure's raw input and parsed output. */
-export type MastraTool<TProc extends AnyProcedure> = Tool<
-	MastraToolInput<TProc>,
-	ProcedureOutput<TProc>
->
+export type MastraTool<
+	TProc extends AnyProcedure,
+	TOutput = ProcedureOutput<TProc>
+> = Tool<MastraToolInput<TProc>, TOutput>
 
 /** LLM tool parameters must be an object; other inputs are a type error. */
 type ObjectInputCheck<TProc> =
@@ -73,16 +75,35 @@ type ObjectInputCheck<TProc> =
  *
  * Mastra checks the input against the procedure's schema (with dates coerced
  * from strings) but passes the raw input on for the procedure to parse;
- * the output is the procedure's parsed result, passed through unchanged.
+ * by default the parsed output passes through. Pair `projectOutput` with an
+ * `outputSchema` to validate and advertise a narrower tool result.
  *
  * A failed call throws an `Error` whose message is what the model reads:
  * `CODE: message` with validation paths for an expected error, a fixed
  * sentence for anything else (reported to `onError`).
  */
+export function createMastraTool<
+	TProc extends AnyProcedure,
+	TSchema extends AnySchema
+>(
+	procedure: TProc & ObjectInputCheck<TProc>,
+	options: CreateMastraToolOptions & ToolProjection<TProc, TSchema>
+): MastraTool<TProc, InferSchemaOutput<TSchema>>
 export function createMastraTool<TProc extends AnyProcedure>(
 	procedure: TProc & ObjectInputCheck<TProc>,
-	options: CreateMastraToolOptions = {}
-): MastraTool<TProc> {
+	options?: CreateMastraToolOptions & {
+		outputSchema?: never
+		projectOutput?: never
+	}
+): MastraTool<TProc>
+export function createMastraTool<TProc extends AnyProcedure>(
+	procedure: TProc & ObjectInputCheck<TProc>,
+	options: CreateMastraToolOptions &
+		(
+			| ToolProjection<TProc, AnySchema>
+			| { outputSchema?: never; projectOutput?: never }
+		) = {}
+) {
 	const meta = readFnMeta(procedure)
 	if (meta.stream)
 		throw new TypeError('orpc-fn: streaming procedures cannot be Mastra tools')
@@ -97,10 +118,16 @@ export function createMastraTool<TProc extends AnyProcedure>(
 		`Mastra tool ${name}`,
 		options
 	)
-	const procedureOutput = soleSchema(
-		procedureDefinition(procedure).outputSchemas,
-		`Mastra tool ${name}`
-	)
+	const projection =
+		options.projectOutput !== undefined || options.outputSchema !== undefined
+			? prepareProjection(options)
+			: undefined
+	const procedureOutput =
+		projection?.outputSchema ??
+		soleSchema(
+			procedureDefinition(procedure).outputSchemas,
+			`Mastra tool ${name}`
+		)
 	if (inputSchema) {
 		if (!objectInputJsonSchema(inputSchema))
 			throw new Error(`${name} must take an object input to be an agent tool`)
@@ -168,8 +195,9 @@ export function createMastraTool<TProc extends AnyProcedure>(
 					'mastra',
 					signal
 				)
+				const output = projection ? await projection.project(result) : result
 				finish('success')
-				return result
+				return output
 			} catch (error) {
 				return fail(error)
 			}

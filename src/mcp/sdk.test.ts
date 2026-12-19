@@ -1,3 +1,4 @@
+import { projectMcpOutput } from '../mcp.js'
 import { expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -394,5 +395,47 @@ test('MCP SDK v1 emits progress heartbeats when client sends progressToken', asy
 	} finally {
 		await client.close()
 		await mcp.close()
+	}
+})
+
+test('MCP v1 custom formatters receive only projected results', async () => {
+	const { fn } = createFn({ procedures: { public: os }, default: 'public' })
+	const route = fn({
+		name: 'board',
+		handler: () => ({ count: 3, internal: 'private' })
+	})
+	const server = new Server(
+		{ name: 'test', version: '1' },
+		{ capabilities: { tools: {} } }
+	)
+	const client = new Client({ name: 'test-client', version: '1' })
+	const [a, b] = InMemoryTransport.createLinkedPair()
+	const prepared = prepareMcpTools(
+		{ route },
+		{
+			filter: () => true,
+			outputs: [
+				projectMcpOutput(route, {
+					outputSchema: z.string(),
+					projectOutput: (result) => String(result.count)
+				})
+			]
+		}
+	)
+	registerPreparedMcpTools(server, prepared, {
+		context: () => ({}),
+		formatResult: (value) => ({
+			content: [{ type: 'text', text: String(value) }]
+		})
+	})
+	await server.connect(b)
+	await client.connect(a)
+	try {
+		expect((await client.callTool({ name: 'board' })).content).toEqual([
+			{ type: 'text', text: '3' }
+		])
+	} finally {
+		await client.close()
+		await server.close()
 	}
 })

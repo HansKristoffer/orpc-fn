@@ -1,4 +1,4 @@
-import { createRedisTransport } from './redis.js'
+import { createRedisTransport, type RedisClusterOptions } from './redis.js'
 
 type Listener = (message: string, channel: string) => void
 
@@ -32,10 +32,11 @@ export type BunRedisCommandClientLike = Pick<BunRedisClientLike, 'send'> &
  */
 export function bunRedisTransport(
 	client: BunRedisCommandClientLike,
-	options: { subscriber?: BunRedisClientLike } = {}
+	options: RedisClusterOptions & { subscriber?: BunRedisClientLike } = {}
 ) {
 	const openSubscriber = subscriberSource(client, options.subscriber)
 	return createRedisTransport({
+		clusterHashTag: options.clusterHashTag,
 		send: (command, args) => client.send(command, args),
 		async connectSubscriber(handlers) {
 			const owned = !options.subscriber

@@ -464,3 +464,118 @@ test('useOrpc({ optional: true }) returns null without a provider', () => {
 	expect(useOrpc({ optional: true })).toBeNull()
 	expect(() => useOrpc()).toThrow('no oRPC client provided')
 })
+
+test('a reactive scope replaces the live stream, drops previous data and isolates writes', async () => {
+	const stream = createTestStream<string>()
+	const scope = ref('north')
+	const next = Promise.withResolvers<string>()
+	const app = withOrpcApp(() =>
+		useLiveQuery(
+			{},
+			() => ({
+				queryKey: ['board'],
+				queryFn: async () => (scope.value === 'north' ? 'north' : next.promise)
+			}),
+			() => stream.subscribe,
+			{ scopeKey: scope, orpc: {} }
+		)
+	)
+	const first = await stream.opened()
+	await app.result.suspense()
+	expect(app.result.data.value).toBe('north')
+	scope.value = 'south'
+	await nextTick()
+	const second = await stream.opened(2)
+	expect(first.closed).toBe(true)
+	expect(app.result.data.value).toBeUndefined()
+	next.resolve('south')
+	await app.result.suspense()
+	await second.push('new event')
+	expect(app.result.data.value).toBe('new event')
+	await app.queryClient.refetchQueries({ queryKey: ['board'] })
+	expect(app.result.data.value).toBe('south')
+	expect(
+		app.queryClient.getQueryData<string>(['board', { orpcFnScope: 'north' }])
+	).toBe('north')
+	app.stop()
+	expect(second.closed).toBe(true)
+})
+
+test('manual streams clear retained events on a scope change with input watching disabled', async () => {
+	const stream = createTestStream<string>()
+	const scope = ref('north')
+	const app = withOrpcApp(() =>
+		useOrpcSubscription({}, () => stream.subscribe, {
+			scopeKey: scope,
+			orpc: {},
+			immediate: false,
+			autoReconnectOnInputChange: false
+		})
+	)
+	await app.result.connect()
+	const first = await stream.opened()
+	await first.push('old')
+	scope.value = 'south'
+	expect(app.result.latestEvent.value).toBeUndefined()
+	expect(app.result.events.value).toEqual([])
+	const second = await stream.opened(2)
+	expect(first.closed).toBe(true)
+	await second.push('new')
+	expect(app.result.latestEvent.value).toBe('new')
+	app.stop()
+	expect(second.closed).toBe(true)
+})
+
+test('manual streams keep the latest scope and input until explicitly disconnected', async () => {
+	const stream = createTestStream<string>()
+	const scope = ref('north')
+	const input = ref('one')
+	const app = withOrpcApp(() =>
+		useOrpcSubscription(input, () => stream.subscribe, {
+			scopeKey: scope,
+			orpc: {},
+			immediate: false
+		})
+	)
+	try {
+		await app.result.connect()
+		scope.value = 'west'
+		scope.value = 'south'
+		input.value = 'two'
+		await nextTick()
+		const second = await stream.opened(2)
+		expect(second.input).toBe('two')
+		scope.value = 'north'
+		await app.result.disconnect()
+		await nextTick()
+		expect(stream.connections).toHaveLength(2)
+		expect(second.closed).toBe(true)
+	} finally {
+		app.stop()
+	}
+})
+
+test('sign-out cancels a scope replacement before it can reopen the stream', async () => {
+	const stream = createTestStream<string>()
+	const session = ref<string | undefined>('north')
+	const app = withOrpcApp(() =>
+		useOrpcSubscription(session, () => stream.subscribe, {
+			orpc: {},
+			scopeKey: session,
+			immediate: () => !!session.value,
+			autoReconnectOnInputChange: false
+		})
+	)
+	try {
+		const first = await stream.opened()
+		await app.result.connect()
+		session.value = undefined
+		await nextTick()
+		expect(first.closed).toBe(true)
+		await nextTick()
+		expect(app.result.status.value).toBe('closed')
+		expect(stream.connections).toHaveLength(1)
+	} finally {
+		app.stop()
+	}
+})

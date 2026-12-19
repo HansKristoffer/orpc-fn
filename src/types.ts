@@ -222,6 +222,7 @@ export type FnDefinition = {
 	extras: object
 	extrasByProcedure?: Partial<Record<string, object>>
 	guards: object
+	requiredGuardValues?: string
 	meta: object
 	tag: string
 	span: SpanLike
@@ -280,21 +281,30 @@ export type Guard<TValue, TParams> = (
 ) => MaybePromise<void | boolean>
 /* biome-ignore-end lint/suspicious/noConfusingVoidType: assertion-style guards */
 
-export type GuardOptions<TGuards> = {
+// Unlike Exclude<unknown, undefined>, this also narrows unknown while preserving null.
+type Defined<T> = T & (NonNullable<unknown> | null)
+
+export type GuardOptions<TGuards, TRequired = never> = {
 	[K in keyof TGuards]?: TGuards[K] extends (
 		value: infer TValue,
 		params: never
 	) => unknown
-		? TValue
+		? K extends TRequired
+			? Defined<TValue>
+			: TValue
 		: never
 }
 
-export type GuardResolvers<TGuards, TInput, TContext> = {
+export type GuardResolvers<TGuards, TInput, TContext, TRequired = never> = {
 	[K in keyof TGuards]?: (params: {
 		input: TInput
 		context: TContext
 		signal: AbortSignal | undefined
-	}) => MaybePromise<GuardOptions<TGuards>[K]>
+	}) => MaybePromise<
+		K extends TRequired
+			? Defined<GuardOptions<TGuards>[K]>
+			: GuardOptions<TGuards>[K]
+	>
 }
 
 /** Match object spread: scoped extras replace shared keys, preserving unions. */
@@ -404,7 +414,7 @@ export type FnRouteBase<
 	TKey extends keyof TDef['procedures'] & string
 > = FlatObject<
 	RouteConfig<TDef['tag']> &
-		GuardOptions<TDef['guards']> & {
+		GuardOptions<TDef['guards'], TDef['requiredGuardValues']> & {
 			meta?: TDef['meta']
 			stream?: boolean
 		} & ProcedureOption<TDef, TKey>
@@ -420,7 +430,8 @@ export type FnRouteOptions<
 	guardResolvers?: GuardResolvers<
 		TDef['guards'],
 		TInput,
-		TDef['procedures'][TKey]['current']
+		TDef['procedures'][TKey]['current'],
+		TDef['requiredGuardValues']
 	>
 	audit?: FnRouteAudit<TDef, TInput, TKey>
 }
@@ -483,7 +494,8 @@ export interface Fn<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				InferSchemaOutput<TInput>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: [TDef['audit']] extends [undefined]
 				? never
@@ -525,7 +537,8 @@ export interface Fn<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				InferSchemaOutput<TInput>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: [TDef['audit']] extends [undefined]
 				? never
@@ -565,7 +578,8 @@ export interface Fn<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				unknown,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: [TDef['audit']] extends [undefined]
 				? never
@@ -605,7 +619,8 @@ export interface Fn<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				unknown,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: [TDef['audit']] extends [undefined]
 				? never
@@ -648,7 +663,8 @@ export interface Fn<TDef extends FnDefinition> {
 			guardResolvers?: GuardResolvers<
 				TDef['guards'],
 				InputOf<TInput>,
-				TDef['procedures'][NoInfer<TKey>]['current']
+				TDef['procedures'][NoInfer<TKey>]['current'],
+				TDef['requiredGuardValues']
 			>
 			audit?: [TDef['audit']] extends [undefined]
 				? never

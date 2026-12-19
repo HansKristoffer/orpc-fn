@@ -274,6 +274,37 @@ describe('tool errors', () => {
 		return requestContext
 	}
 
+	test('projects parsed results, validates once and never falls back to the full result', async () => {
+		const schema = zod.object({ allowed: zod.boolean() })
+		const tool = createMastraTool(testProcedureWithSchemas, {
+			outputSchema: schema,
+			projectOutput: async (result) => ({
+				allowed: result.success,
+				unexpected: result.message
+			})
+		})
+		expect(await run(tool)).toEqual({ allowed: true })
+		const reported: unknown[] = []
+		for (const projectOutput of [
+			() => ({ allowed: 'wrong' as never }),
+			() => {
+				throw new ORPCError('BAD_REQUEST', { message: 'private' })
+			}
+		]) {
+			const failed = createMastraTool(testProcedureWithSchemas, {
+				outputSchema: schema,
+				projectOutput,
+				onError: (error) => reported.push(error)
+			})
+			await expect(run(failed)).rejects.toThrow('failed unexpectedly')
+		}
+		expect(reported).toHaveLength(2)
+		expect(() =>
+			createMastraTool(testProcedureWithSchemas, {
+				outputSchema: schema
+			} as never)
+		).toThrow('projectOutput')
+	})
 	test('an expected error reads as CODE: message', async () => {
 		const refuse = fn({
 			name: 'test.refuse',

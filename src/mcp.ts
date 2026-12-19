@@ -1,7 +1,8 @@
-import type { AnyProcedureContract } from '@orpc/contract'
+import type { AnyProcedureContract, AnySchema } from '@orpc/contract'
 import type { AnyProcedure, AnyRouter } from '@orpc/server'
 import { openapiRoute } from './compatibility.js'
 import {
+	passThroughOutputSchema,
 	procedureInputSchema,
 	procedureOutputSchema,
 	rawInputSchema,
@@ -18,6 +19,11 @@ import {
 	toToolName
 } from './meta.js'
 import { walkResolvedProcedures } from './router.js'
+import {
+	prepareProjection,
+	type PreparedProjection,
+	type ToolProjection
+} from './tool-output.js'
 
 export { allOf, anyOf, hasTag, hasTags, not, toToolName }
 export { rawInputSchema as toolInputSchema }
@@ -32,7 +38,26 @@ export type McpToolAnnotations = {
 	openWorldHint?: boolean | undefined
 }
 
+/** A procedure and its validated tool result, created with projectMcpOutput. */
+export type McpOutput = ToolProjection<never, AnySchema> & {
+	procedure: AnyProcedure
+}
+
+/** Bind a validated result projection to the exact procedure exposed in the router. */
+export function projectMcpOutput<
+	TProc extends AnyProcedure,
+	TSchema extends AnySchema
+>(procedure: TProc, options: ToolProjection<TProc, TSchema>): McpOutput {
+	return {
+		procedure,
+		outputSchema: options.outputSchema,
+		projectOutput: options.projectOutput
+	}
+}
+
 export type McpTool = {
+	/** @internal Runs before either built-in or custom formatting. */
+	projectOutput?: PreparedProjection['project']
 	/** Tool name: the sanitized `fn` name (`user.me` becomes `user-me`). */
 	name: string
 	procedure: AnyProcedure
@@ -45,9 +70,9 @@ export type McpTool = {
 		 */
 		inputSchema?: ToolSchema
 		/**
-		 * The procedure's single output schema, if declared. `prepareMcpTools`
-		 * advertises it as MCP `outputSchema` when its JSON Schema is a
-		 * non-optional top-level object.
+		 * The projection schema, or the procedure's single output schema, if declared.
+		 * `prepareMcpTools` advertises it as MCP `outputSchema` when its JSON Schema
+		 * is a non-optional top-level object.
 		 */
 		outputSchema?: ToolSchema
 		annotations: McpToolAnnotations & { readOnlyHint: boolean }
@@ -57,6 +82,8 @@ export type McpTool = {
 /** Which procedures become tools, and their names, titles and hints. */
 type ListToolsOptions = {
 	filter?: ProcedureFilter
+	/** When supplied, every selected tool needs a projection created with projectMcpOutput. */
+	outputs?: readonly McpOutput[]
 	/** Sets `readOnlyHint`. Default: GET routes. */
 	readOnly?: ProcedureFilter
 	/**
@@ -138,6 +165,18 @@ export function listTools(
 		throw new TypeError('orpc-fn: MCP annotations must be a function')
 	if (options.title !== undefined && typeof options.title !== 'function')
 		throw new TypeError('orpc-fn: MCP title must be a function')
+	const projections = new Map<AnyProcedure, PreparedProjection>()
+	if (options.outputs !== undefined) {
+		if (!Array.isArray(options.outputs))
+			throw new TypeError('orpc-fn: MCP outputs must be an array')
+		for (const output of options.outputs) {
+			if (!output?.procedure || projections.has(output.procedure))
+				throw new TypeError(
+					'orpc-fn: expected one projectMcpOutput per procedure'
+				)
+			projections.set(output.procedure, prepareProjection(output))
+		}
+	}
 	const tools: McpTool[] = []
 	const names = new Map<string, AnyProcedure>()
 	walkResolvedProcedures(
@@ -166,7 +205,14 @@ export function listTools(
 				`MCP tool ${name}`,
 				options
 			)
-			const outputSchema = procedureOutputSchema(procedure, options)
+			const projection = projections.get(procedure)
+			if (options.outputs !== undefined && !projection)
+				throw new TypeError(
+					`orpc-fn: missing output projection for MCP tool ${name}`
+				)
+			const outputSchema = projection
+				? passThroughOutputSchema(projection.outputSchema, options)
+				: procedureOutputSchema(procedure, options)
 			const description = meta.description || undefined
 			const title = options.title
 				? options.title(procedure, path) || undefined
@@ -178,6 +224,7 @@ export function listTools(
 				options.annotations?.(procedure, path)
 			)
 			tools.push({
+				...(projection ? { projectOutput: projection.project } : {}),
 				name,
 				procedure,
 				config: {
