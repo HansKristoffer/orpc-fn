@@ -238,6 +238,8 @@ export type HandlerConfig<R extends AnyRouter> = {
 	 * and OpenAPI handlers). A batch is measured as the one request it is.
 	 * Default: no limit, so set it where nothing in front of the handler
 	 * limits the body, e.g. a Next.js API route with `bodyParser: false`.
+	 * A declared `content-length` is trusted, since an HTTP server enforces
+	 * it: keep it true on a `Request` you build or whose body you replace.
 	 *
 	 * A function gives each procedure its own limit:
 	 * `({ path }) => (path.join('.') === 'import.upload' ? 10_000_000 : 1_000_000)`.
@@ -580,10 +582,32 @@ function mountPlugin<T extends Context>(
 const MAX_BODY_LIMITERS = 256
 
 /**
- * oRPC's `RequestLimitHandlerPlugin` with a limit chosen per request. For a
- * fixed numeric limit, uses oRPC's plugin directly with zero extra wrapping.
- * For a function limit, decides at the first read: by then a single call has
- * its procedure, and a batch (matched by header alone) has none.
+ * Whether the headers already prove a body of at most `limit` bytes. An HTTP
+ * server ends the body at its `content-length`, or refuses the request, so
+ * a declared length needs no counting. Not with `transfer-encoding`, which
+ * overrides the length, or `content-encoding`, where it is the compressed one.
+ */
+function declaresAtMost(
+	limit: number,
+	headers: StandardHandlerRoutingInterceptorOptions<Context>['request']['headers']
+): boolean {
+	const length = headers['content-length']
+	return (
+		typeof length === 'string' &&
+		/^\d+$/.test(length) &&
+		Number(length) <= limit &&
+		headers['transfer-encoding'] === undefined &&
+		headers['content-encoding'] === undefined
+	)
+}
+
+/**
+ * oRPC's `RequestLimitHandlerPlugin`, for the bodies that need it: it pipes
+ * a body through a counting stream and a second `Response`, which makes a
+ * small call about half as expensive again. A body whose headers prove it
+ * fits is read as if there were no limit. The limit is decided at the first
+ * read: by then a single call has its procedure, and a batch (matched by
+ * header alone) has none.
  */
 function bodyLimitPlugin<T extends Context>(
 	maxBodySize: MaxBodySize
@@ -592,12 +616,6 @@ function bodyLimitPlugin<T extends Context>(
 		const request = mountRequestOf(context)
 		if (request) request.bodyTooLarge = true
 		return new ORPCError('PAYLOAD_TOO_LARGE')
-	}
-	if (typeof maxBodySize === 'number') {
-		return new RequestLimitHandlerPlugin<T>({
-			maxBodySize,
-			error: markTooLarge
-		})
 	}
 
 	type Routing = (
@@ -623,6 +641,7 @@ function bodyLimitPlugin<T extends Context>(
 		return limiter
 	}
 	const limitOf = (request: BodyLimitRequest | undefined): number => {
+		if (typeof maxBodySize === 'number') return maxBodySize
 		const limit = maxBodySize(request ?? { procedure: undefined, path: [] })
 		if (typeof limit !== 'number' || !(limit > 0))
 			// Not a TypeError: oRPC answers a body that fails to decode with 400.
@@ -632,6 +651,17 @@ function bodyLimitPlugin<T extends Context>(
 				)
 			})
 		return limit
+	}
+
+	/** Records whose limit to ask for, before the body is read. */
+	const noteMatch: NonNullable<
+		StandardHandlerOptions<T>['interceptors']
+	>[number] = ({ next, context, procedure, path }) => {
+		const request = mountRequestOf(context)
+		// The first match only: a batch's calls come after its body.
+		if (request && !request.bodyLimitFor)
+			request.bodyLimitFor = { procedure, path }
+		return next()
 	}
 
 	return {
@@ -645,7 +675,11 @@ function bodyLimitPlugin<T extends Context>(
 				let limited: Promise<Request> | undefined
 				const limit = async (): Promise<Request> => {
 					const size = limitOf(mountRequestOf(rest.context)?.bodyLimitFor)
-					if (size === Number.POSITIVE_INFINITY) return rest.request
+					if (
+						size === Number.POSITIVE_INFINITY ||
+						declaresAtMost(size, rest.request.headers)
+					)
+						return rest.request
 					// Run for the request it hands on, whose body it counts.
 					let request = rest.request
 					await limiterFor(size)({
@@ -673,16 +707,9 @@ function bodyLimitPlugin<T extends Context>(
 			return {
 				...options,
 				routingInterceptors: [routing, ...(options.routingInterceptors ?? [])],
-				interceptors: [
-					({ next, context, procedure, path }) => {
-						const request = mountRequestOf(context)
-						// The first match only: a batch's calls come after its body.
-						if (request && !request.bodyLimitFor)
-							request.bodyLimitFor = { procedure, path }
-						return next()
-					},
-					...(options.interceptors ?? [])
-				]
+				...(typeof maxBodySize === 'function'
+					? { interceptors: [noteMatch, ...(options.interceptors ?? [])] }
+					: {})
 			}
 		}
 	}

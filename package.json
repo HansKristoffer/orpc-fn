@@ -150,7 +150,8 @@
 		"test:consumers:shared-types": "PEER_PROFILE=shared-types bun scripts/check-consumers.ts",
 		"verify:package": "node scripts/verify-package.mjs",
 		"test:types-performance": "bun scripts/check-types-performance.ts",
-		"test:client-bundle": "bun scripts/check-client-bundle.ts"
+		"test:client-bundle": "bun scripts/check-client-bundle.ts",
+		"bench": "bun scripts/bench.ts"
 	},
 	"dependencies": {
 		"hanzio": "^3.4.0"
