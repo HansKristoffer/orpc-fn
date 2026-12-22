@@ -8,11 +8,15 @@ import {
 	type IncomingMessage,
 	request as httpRequest
 } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { type AddressInfo, connect } from 'node:net'
 import zlib from 'node:zlib'
 import { createORPCClient } from '@orpc/client'
 import { ORPCError, os, type RouterClient } from '@orpc/server'
-import { CORSHandlerPlugin, TimeoutHandlerPlugin } from '@orpc/server/plugins'
+import {
+	CORSHandlerPlugin,
+	RequestCompressionHandlerPlugin,
+	TimeoutHandlerPlugin
+} from '@orpc/server/plugins'
 import { z } from 'zod'
 import { captureBatch } from '../tests/batch.js'
 import { quiet } from '../tests/fixture.js'
@@ -313,6 +317,21 @@ function raw(
 				: init.body
 		if (init.chunked && body !== undefined) req.write(body)
 		req.end(init.chunked ? undefined : body)
+	})
+}
+
+/** Writes `request` to the socket as it is, and reads until the server is done. */
+function rawSocket(url: string, request: string): Promise<string> {
+	return new Promise((resolve) => {
+		const { hostname, port } = new URL(url)
+		let received = ''
+		const socket = connect(Number(port), hostname, () => socket.write(request))
+		socket.on('data', (chunk) => {
+			received += chunk
+		})
+		// A server that refuses early may reset after its answer; 'close' follows.
+		socket.on('error', () => {})
+		socket.on('close', () => resolve(received))
 	})
 }
 
@@ -953,6 +972,78 @@ for (const adapter of adapters) {
 			expect(decodeRpcBatchResponse(decodeText(small))).toEqual([
 				{ id: '1', status: 200, output: { text: 'a' } }
 			])
+		})
+
+		// A body its content-length proves small is read without counting, so
+		// the headers that prove it must not be something a client can fake.
+		test('maxBodySize holds when the framing headers lie', async () => {
+			const url = await serve({
+				maxBodySize: 1024,
+				plugins: [new RequestCompressionHandlerPlugin()]
+			})
+			const large = rpcBody({ text: 'x'.repeat(4096) })
+			const head = [
+				'POST /rpc/echo HTTP/1.1',
+				'Host: localhost',
+				'Content-Type: application/json',
+				'Connection: close'
+			]
+			const chunks = `${large.length.toString(16)}\r\n${large}\r\n0\r\n\r\n`
+			const lies: [headers: string[], body: string][] = [
+				[['Content-Length: 20'], large],
+				[['Content-Length: 20', 'Transfer-Encoding: chunked'], chunks],
+				[['Transfer-Encoding: chunked', 'Content-Length: 20'], chunks],
+				[['Content-Length: 20', `Content-Length: ${large.length}`], large]
+			]
+			for (const [headers, body] of lies) {
+				const answer = await rawSocket(
+					url,
+					`${[...head, ...headers].join('\r\n')}\r\n\r\n${body}`
+				)
+				expect(answer).toMatch(/^HTTP\/1\.1 4(00|13) /)
+			}
+
+			// Its content-length is the compressed size: 4 KB arrive as 60 bytes.
+			const bomb = zlib.gzipSync(large).toString('latin1')
+			expect(bomb.length).toBeLessThan(1024)
+			const refused = await raw(`${url}/rpc/echo`, {
+				headers: {
+					'content-type': 'application/json',
+					'content-encoding': 'gzip'
+				},
+				body: bomb,
+				latin1: true
+			})
+			expect(refused.status).toBe(413)
+		})
+
+		test('maxBodySize counts only a body its headers do not prove small', async () => {
+			const Original = globalThis.TransformStream
+			let counted = 0
+			globalThis.TransformStream = class<I, O> extends Original<I, O> {
+				constructor(...args: ConstructorParameters<typeof Original<I, O>>) {
+					super(...args)
+					counted++
+				}
+			}
+			try {
+				for (const maxBodySize of [1024, () => 1024]) {
+					const url = await serve({ maxBodySize })
+					const send = (chunked: boolean) =>
+						raw(`${url}/rpc/echo`, {
+							headers: { 'content-type': 'application/json' },
+							body: rpcBody({ text: 'ok' }),
+							chunked
+						})
+					counted = 0
+					expect(decode(await send(false))).toEqual({ json: { text: 'ok' } })
+					expect(counted).toBe(0)
+					expect(decode(await send(true))).toEqual({ json: { text: 'ok' } })
+					expect(counted).toBe(1)
+				}
+			} finally {
+				globalThis.TransformStream = Original
+			}
 		})
 
 		test('a maxBodySize function that returns no usable limit refuses the request', async () => {
