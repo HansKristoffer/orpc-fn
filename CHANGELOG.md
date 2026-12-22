@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.19.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.18.0...v0.19.0) (2026-12-22)
+
+
+### Features
+
+* classify cancellations as aborted, not defects ([a8f25e3](https://github.com/HansKristoffer/orpc-fn/commit/a8f25e38fefc29c788a59c747a8cacd600b0f2f3))
+* classify cancellations as aborted, not defects ([e4781e0](https://github.com/HansKristoffer/orpc-fn/commit/e4781e0e51729cf2d3e808ff18534d790925f90a))
+* isolate live queries by access scope and validate tool outputs ([#63](https://github.com/HansKristoffer/orpc-fn/issues/63)) ([f027c9b](https://github.com/HansKristoffer/orpc-fn/commit/f027c9b63292c2859232b6177d4d3271ceffd326))
+
+
+### Bug Fixes
+
+* **vue,react:** infer stream event types on TypeScript 7.1+ ([e75b4c3](https://github.com/HansKristoffer/orpc-fn/commit/e75b4c35944595d488bbff950021daef3f12dc5e))
+
+
+### Performance Improvements
+
+* **adapters:** stop counting request bodies that declare a small enough length ([#64](https://github.com/HansKristoffer/orpc-fn/issues/64)) ([21886ed](https://github.com/HansKristoffer/orpc-fn/commit/21886ed2a7ef713fd2cde61369c0b4ccca3100cd))
+
 ## [0.18.0](https://github.com/HansKristoffer/orpc-fn/compare/v0.17.0...v0.18.0) (2026-12-10)
 
 
